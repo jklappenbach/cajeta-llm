@@ -11,6 +11,8 @@ import dev.cajeta.llm.model.Linear;
 import cajeta.math.Tensor;
 import dev.cajeta.ml.kernels.gemm.BlockGemm;
 import dev.cajeta.ml.kernels.quant.Q4kBlock;
+import dev.cajeta.ml.kernels.testing.ValueCheck;
+import cajeta.xpu.ShapeChoice;
 
 /** kernel-drivers 10.2.4: the Q5_K, Q6_K, Q3_K and Q2_K prefill GEMMs through ml.kernels' entries against the engine's own route, on a GPU the split formats on llm's split rows. */
 public class KEntryTest {
@@ -41,6 +43,7 @@ public class KEntryTest {
         Tensor<float32> y #= LinearKernelRouteTest.ramp(0L, (int64) rows * (int64) LinearKernelRouteTest.CO);
         QuantKernel.setRoutingEnabled(true);
         Linear.setKEntry(entry);
+        Linear.setEntryAll(entry);
         Linear.stageBatch(x, 0L, rows, LinearKernelRouteTest.CI, Linear.nextStageTag());
         Linear.resetRouteSaid();
         PrefillTap tap = heap PrefillTap();
@@ -48,6 +51,7 @@ public class KEntryTest {
         lin.matmulInto(rows, y, 0L);
         Diag.register(null);
         Linear.setKEntry(false);
+        Linear.setEntryAll(false);
         String r #= tap.namesOf("batch-route");
         KEntryTest.said #= r.clone();
         boolean took = r.indexOf("[k entry]") >= 0L;
@@ -101,14 +105,33 @@ public class KEntryTest {
         return #out;
     }
 
-    /** The entry at `rows` against the engine's first `rows` rows at a whole number of 64 (its tiles take whole tiles only), within 1e-3; where the entry does not serve, the engine's own route (coop on) both times. On a GPU, Q3_K, Q8_0, Q4_0 and Q5_0, where the engine has no int8 batch route at this size, against the float definition within 2% of the sum of the terms' magnitudes (the activation's int8 rounding is at most 0.8% of it, and the terms cancel). */
-    static void agree(int32 ty, String file, int32 rows) {
-        boolean byDef = !KEntryTest.onCpu() && (ty == Quant.GG_Q3_K || ty == Quant.GG_Q8_0 || ty == Quant.GG_Q4_0 || ty == Quant.GG_Q5_0);
-        float32 tol = byDef ? 0.02f : 0.001f;
-        boolean coop = !KEntryTest.expected(ty);
-        float32[] a #= byDef ? KEntryTest.definition(ty, file, rows) : KEntryTest.project(ty, file, false, (rows + 63) / 64 * 64, coop);
-        String ra #= byDef ? "definition" : KEntryTest.said.clone();
-        float32[] b #= KEntryTest.project(ty, file, true, rows, coop);
+    /** The ml.kernels piece name of `ty`. */
+    static String piece(int32 ty) {
+        if (ty == Quant.GG_Q4_K) { return "Q4kBlock"; }
+        if (ty == Quant.GG_Q5_K) { return "Q5kBlock"; }
+        if (ty == Quant.GG_Q6_K) { return "Q6kBlock"; }
+        if (ty == Quant.GG_Q3_K) { return "Q3kBlock"; }
+        if (ty == Quant.GG_Q2_K) { return "Q2kBlock"; }
+        if (ty == Quant.GG_Q8_0) { return "Q80Block"; }
+        if (ty == Quant.GG_Q5_0) { return "Q50Block"; }
+        return "Q40Block";
+    }
+
+    /** Whether `ty` is a 32-value format (Block32Gemm's tiles). */
+    static boolean is32(int32 ty) { return ty == Quant.GG_Q8_0 || ty == Quant.GG_Q5_0 || ty == Quant.GG_Q4_0; }
+
+    /** The entry's tile family name for `ty`. */
+    static String family(int32 ty) { return KEntryTest.is32(ty) ? "block32GemmTile" : "blockGemmTile"; }
+
+    /** The kernel name of `ty`'s tile member `m` (0 the 128 tile, 1 the 64). */
+    static #String member(int32 ty, int32 m) {
+        String head #= KEntryTest.is32(ty) ? "Block32GemmTile_dev_cajeta_ml_kernels_quant_" : "BlockGemmTile_dev_cajeta_ml_kernels_quant_";
+        String shape #= m == 0 ? "_128_128_32_64_128_" : "_64_64_32_32_128_";
+        return head + KEntryTest.piece(ty) + shape + (KEntryTest.is32(ty) ? "tile" : "blockTile");
+    }
+
+    /** `b` within `tol` of `a` (scaled by `mags` when `byDef`), else a failure naming both routes. */
+    static void close(float32[] a, float32[] b, boolean byDef, float32 tol, String file, int32 rows, String ra) {
         int64 i = 0L;
         while (i < b.count()) {
             float32 d = a[i] - b[i];
@@ -118,6 +141,46 @@ public class KEntryTest {
             if (d > tol * (1.0f + m)) { Assert.fail(file + " rows " + rows + " value " + i + ": entry " + b[i] + " against " + a[i] + " (engine " + ra + ", entry " + KEntryTest.said + ", scale " + m + ")"); }
             i = i + 1L;
         }
+    }
+
+    /** The entry at `rows` against `a`, crediting the kernels it ran where it serves; on a GPU once for each tile member, pinned. */
+    static void entryAgrees(int32 ty, String file, int32 rows, boolean coop, float32[] a, boolean byDef, float32 tol, String ra) {
+        if (!KEntryTest.expected(ty)) {
+            float32[] e #= KEntryTest.project(ty, file, true, rows, coop);
+            KEntryTest.close(a, e, byDef, tol, file, rows, ra);
+            return;
+        }
+        if (KEntryTest.onCpu()) {
+            int64[] vc #= ValueCheck.mark();
+            float32[] b #= KEntryTest.project(ty, file, true, rows, coop);
+            KEntryTest.close(a, b, byDef, tol, file, rows, ra);
+            ValueCheck.credit(vc);
+            return;
+        }
+        String fam #= KEntryTest.family(ty);
+        int32 m = 0;
+        while (m < 2) {
+            String k #= KEntryTest.member(ty, m);
+            ShapeChoice.setShapeOverride(fam, k);
+            Linear.forgetEntryShapes();
+            int64[] vc #= ValueCheck.mark();
+            float32[] b #= KEntryTest.project(ty, file, true, rows, coop);
+            ShapeChoice.clearShapeOverride(fam);
+            KEntryTest.close(a, b, byDef, tol, file, rows, ra + ", member " + k);
+            ValueCheck.credit(vc);
+            m = m + 1;
+        }
+        Linear.forgetEntryShapes();
+    }
+
+    /** The entry at `rows` against the engine's first `rows` rows at a whole number of 64 (its tiles take whole tiles only), within 1e-3; where the entry does not serve, the engine's own route (coop on) both times. On a GPU, Q3_K, Q8_0, Q4_0 and Q5_0, where the engine has no int8 batch route at this size, against the float definition within 2% of the sum of the terms' magnitudes (the activation's int8 rounding is at most 0.8% of it, and the terms cancel). */
+    static void agree(int32 ty, String file, int32 rows) {
+        boolean byDef = !KEntryTest.onCpu() && (ty == Quant.GG_Q3_K || ty == Quant.GG_Q8_0 || ty == Quant.GG_Q4_0 || ty == Quant.GG_Q5_0);
+        float32 tol = byDef ? 0.02f : 0.001f;
+        boolean coop = !KEntryTest.expected(ty);
+        float32[] a #= byDef ? KEntryTest.definition(ty, file, rows) : KEntryTest.project(ty, file, false, (rows + 63) / 64 * 64, coop);
+        String ra #= byDef ? "definition" : KEntryTest.said.clone();
+        KEntryTest.entryAgrees(ty, file, rows, coop, a, byDef, tol, ra);
     }
 
     @Test
@@ -140,4 +203,35 @@ public class KEntryTest {
 
     @Test
     public void q40TakesItsEntryWhereTheLayoutMatchesAndAgrees() { KEntryTest.agree(Quant.GG_Q4_0, "q4_0.bin", 37); KEntryTest.agree(Quant.GG_Q4_0, "q4_0.bin", 128); }
+
+    /** Whether a Q8_0 prefill of `rows` took the entry with the entries on, `all` forcing it past the formats where the engine wins. */
+    static boolean q80Took(boolean all, int32 rows) {
+        Linear.setCpuXWidth(8);
+        Linear lin #= LinearKernelRouteTest.tiled(Quant.GG_Q8_0, "q8_0.bin");
+        lin.allowInterleave();
+        Tensor<float32> x #= LinearKernelRouteTest.ramp((int64) rows * (int64) LinearKernelRouteTest.CI, 0L);
+        Tensor<float32> y #= LinearKernelRouteTest.ramp(0L, (int64) rows * (int64) LinearKernelRouteTest.CO);
+        QuantKernel.setRoutingEnabled(true);
+        Linear.setKEntry(true);
+        Linear.setEntryAll(all);
+        Linear.stageBatch(x, 0L, rows, LinearKernelRouteTest.CI, Linear.nextStageTag());
+        Linear.resetRouteSaid();
+        PrefillTap tap = heap PrefillTap();
+        Diag.register(tap);
+        lin.matmulInto(rows, y, 0L);
+        Diag.register(null);
+        Linear.setKEntry(false);
+        Linear.setEntryAll(false);
+        Linear.setCpuXWidth(0);
+        String r #= tap.namesOf("batch-route");
+        return r.indexOf("[k entry]") >= 0L;
+    }
+
+    /** FIRES: on the cpu Q8_0 keeps the engine's route with the entries on (the entry is 2 to 4% slower there, 10.2.4.4); DOES NOT: entryAll sends it to the entry. */
+    @Test
+    public void q80OnTheCpuYieldsToTheEngine() {
+        if (!KEntryTest.onCpu()) { return; }
+        Assert.isTrue(!KEntryTest.q80Took(false, 37));
+        Assert.isTrue(KEntryTest.q80Took(true, 37));
+    }
 }
