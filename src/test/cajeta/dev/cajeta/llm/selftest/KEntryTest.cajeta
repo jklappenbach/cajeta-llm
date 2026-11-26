@@ -1,5 +1,7 @@
 package dev.cajeta.llm.selftest;
 
+import cajeta.lang.Cajeta;
+import cajeta.io.file.File;
 import dev.cajeta.unit.Assert;
 import dev.cajeta.unit.Test;
 import dev.cajeta.llm.Diag;
@@ -10,19 +12,22 @@ import cajeta.math.Tensor;
 import dev.cajeta.ml.kernels.gemm.BlockGemm;
 import dev.cajeta.ml.kernels.quant.Q4kBlock;
 
-/** kernel-drivers 10.2.4: the Q5_K, Q6_K, Q3_K and Q2_K prefill GEMMs through ml.kernels' entries against the engine's own route; on a GPU the split-layout formats keep the engine's route. */
+/** kernel-drivers 10.2.4: the Q5_K, Q6_K, Q3_K and Q2_K prefill GEMMs through ml.kernels' entries against the engine's own route, on a GPU the split formats on llm's split rows. */
 public class KEntryTest {
 
     public KEntryTest() { return; }
 
-    /** Whether the entry should serve `ty` here: everywhere on the cpu, and on a GPU where llm keeps the file layout. */
-    static boolean expected(int32 ty) {
-        BlockGemm<Q4kBlock> op = heap BlockGemm<Q4kBlock>();
-        return op.packsRows() || !Quant.splitOn(ty);
-    }
+    static String said = "";
 
-    static #float32[] project(int32 ty, String file, boolean entry, int32 rows) {
+    /** Whether the entry should serve `ty` here: every K format, on the cpu and on a GPU (the split formats on llm's split rows). */
+    static boolean expected(int32 ty) { return true; }
+
+    /** The projection through the entry or the engine's int8 tile (coop off and the tile pinned where the engine has one: the f16 coop route sums another activation). */
+    static #float32[] project(int32 ty, String file, boolean entry, int32 rows, boolean coop) {
         Linear.setCpuXWidth(8);
+        Linear.setCoop(coop);
+        Linear.setTileBeatsDeq(1);
+        Linear.setMatrixCoresPay(1);
         Linear lin #= LinearKernelRouteTest.tiled(ty, file);
         lin.allowInterleave();
         Tensor<float32> x #= LinearKernelRouteTest.ramp((int64) rows * (int64) LinearKernelRouteTest.CI, 0L);
@@ -37,6 +42,7 @@ public class KEntryTest {
         Diag.register(null);
         Linear.setKEntry(false);
         String r #= tap.namesOf("batch-route");
+        KEntryTest.said #= r.clone();
         boolean took = r.indexOf("[k entry]") >= 0L;
         if (entry && took != KEntryTest.expected(ty)) { Assert.fail(file + ": entry served " + took + ", expected " + KEntryTest.expected(ty) + ": " + r); }
         if (!entry && took) { Assert.fail(file + ": the entry served with its switch off: " + r); }
@@ -45,18 +51,53 @@ public class KEntryTest {
         int64 i = 0L;
         while (i < n) { out[i] = y.flatGet(i); i = i + 1L; }
         Linear.setCpuXWidth(0);
+        Linear.setCoop(true);
+        Linear.setTileBeatsDeq(0);
+        Linear.setMatrixCoresPay(0);
         return #out;
     }
 
+    /** The float definition of the tiled fixture's projection: row `o` of the weight is fixture block `o % 8`, dequantized in `<file>.f32`. */
+    static #float32[] definition(String file, int32 rows) {
+        String f32 #= file.substring(0, (int32) file.byteLength() - 4) + ".f32";
+        int8[] raw #= File.readAllBytes(LinearKernelRouteTest.KQ + f32);
+        int64 n = (int64) rows * (int64) LinearKernelRouteTest.CO;
+        float32[] out #= heap float32[n];
+        int64 t = 0L;
+        while (t < (int64) rows) {
+            int64 o = 0L;
+            while (o < (int64) LinearKernelRouteTest.CO) {
+                float64 acc = 0.0;
+                int64 k = 0L;
+                while (k < (int64) LinearKernelRouteTest.CI) {
+                    int64 at = ((o % 8L) * 256L + k) * 4L;
+                    int32 bits = ((int32) raw[at] & 255) | (((int32) raw[at + 1L] & 255) << 8) | (((int32) raw[at + 2L] & 255) << 16) | (((int32) raw[at + 3L] & 255) << 24);
+                    int64 xi = t * (int64) LinearKernelRouteTest.CI + k;
+                    float64 x = (float64) ((float32) ((xi % 11L) - 5L) * 0.375f);
+                    acc = acc + x * (float64) Cajeta.bitsToF32(bits);
+                    k = k + 1L;
+                }
+                out[t * (int64) LinearKernelRouteTest.CO + o] = (float32) acc;
+                o = o + 1L;
+            }
+            t = t + 1L;
+        }
+        return #out;
+    }
+
+    /** The entry at `rows` against the engine's first `rows` rows at a whole number of 64 (its tiles take whole tiles only), within 1e-3. Q3_K on a GPU, where the engine has no int8 batch route at this size, against the float definition within 2% (the activation's int8 rounding). */
     static void agree(int32 ty, String file, int32 rows) {
-        float32[] a #= KEntryTest.project(ty, file, false, rows);
-        float32[] b #= KEntryTest.project(ty, file, true, rows);
+        boolean byDef = ty == Quant.GG_Q3_K && !heap BlockGemm<Q4kBlock>().packsRows();
+        float32 tol = byDef ? 0.02f : 0.001f;
+        float32[] a #= byDef ? KEntryTest.definition(file, rows) : KEntryTest.project(ty, file, false, (rows + 63) / 64 * 64, false);
+        String ra #= byDef ? "definition" : KEntryTest.said.clone();
+        float32[] b #= KEntryTest.project(ty, file, true, rows, false);
         int64 i = 0L;
-        while (i < a.count()) {
+        while (i < b.count()) {
             float32 d = a[i] - b[i];
             if (d < 0.0f) { d = 0.0f - d; }
             float32 m = a[i] < 0.0f ? 0.0f - a[i] : a[i];
-            if (d > 0.001f * (1.0f + m)) { Assert.fail(file + " row value " + i + ": entry " + b[i] + " against " + a[i]); }
+            if (d > tol * (1.0f + m)) { Assert.fail(file + " rows " + rows + " value " + i + ": entry " + b[i] + " against " + a[i] + " (engine " + ra + ", entry " + KEntryTest.said + ")"); }
             i = i + 1L;
         }
     }
