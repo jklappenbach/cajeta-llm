@@ -24,7 +24,12 @@ import dev.cajeta.llm.io.Quant;
 import dev.cajeta.llm.io.QuantKernel;
 import dev.cajeta.llm.io.TcTile;
 import dev.cajeta.ml.kernels.gemm.BlockGemm;
+import dev.cajeta.ml.kernels.gemm.QuantGemm;
+import dev.cajeta.ml.kernels.quant.Q2kBlock;
+import dev.cajeta.ml.kernels.quant.Q3kBlock;
 import dev.cajeta.ml.kernels.quant.Q4kBlock;
+import dev.cajeta.ml.kernels.quant.Q5kBlock;
+import dev.cajeta.ml.kernels.quant.Q6kBlock;
 import dev.cajeta.ml.kernels.tune.TileFamily;
 import dev.cajeta.llm.io.Q4TileShape;
 import dev.cajeta.llm.io.WmmaKernel;
@@ -3237,26 +3242,60 @@ public final class Linear extends InfModule {
 
     public static void resetRouteSaid() { Linear.routeSaid = 0L; Linear.shapeSaid = 0L; }
     static boolean q4EntryOn = false;
-    static BlockGemm<Q4kBlock> q4Ent;
+    static boolean kEntryOn = false;
+    static QuantGemm q4Ent;
+    static QuantGemm q5Ent;
+    static QuantGemm q6Ent;
+    static QuantGemm q3Ent;
+    static QuantGemm q2Ent;
 
     /** Routes the Q4_K prefill GEMM through ml.kernels' entry by name (kernel-drivers 10.2, measurement). */
     public static void setQ4Entry(boolean on) { Linear.q4EntryOn = on; }
 
-    /** The Q4_K GEMM entry, built on first use. */
-    static BlockGemm<Q4kBlock> q4Entry() {
-        if (Linear.q4Ent == null) {
-            Linear.q4Ent #= heap BlockGemm<Q4kBlock>();
-            Linear.q4Ent.setShapeDir(Linear.tuneDir);
+    /** Routes the Q5_K, Q6_K, Q3_K and Q2_K prefill GEMMs through ml.kernels' entries (kernel-drivers 10.2.4, measurement). */
+    public static void setKEntry(boolean on) { Linear.kEntryOn = on; }
+
+    /** The GEMM entry for K format `ty` when its switch is on, built on first use; null otherwise. */
+    static QuantGemm entryFor(int32 ty) {
+        if (ty == Quant.GG_Q4_K && Linear.q4EntryOn) {
+            if (Linear.q4Ent == null) { Linear.q4Ent #= heap BlockGemm<Q4kBlock>(); Linear.q4Ent.setShapeDir(Linear.tuneDir); }
+            return Linear.q4Ent;
         }
-        return Linear.q4Ent;
+        if (!Linear.kEntryOn) { return null; }
+        if (ty == Quant.GG_Q5_K) {
+            if (Linear.q5Ent == null) { Linear.q5Ent #= heap BlockGemm<Q5kBlock>(); Linear.q5Ent.setShapeDir(Linear.tuneDir); }
+            return Linear.q5Ent;
+        }
+        if (ty == Quant.GG_Q6_K) {
+            if (Linear.q6Ent == null) { Linear.q6Ent #= heap BlockGemm<Q6kBlock>(); Linear.q6Ent.setShapeDir(Linear.tuneDir); }
+            return Linear.q6Ent;
+        }
+        if (ty == Quant.GG_Q3_K) {
+            if (Linear.q3Ent == null) { Linear.q3Ent #= heap BlockGemm<Q3kBlock>(); Linear.q3Ent.setShapeDir(Linear.tuneDir); }
+            return Linear.q3Ent;
+        }
+        if (ty == Quant.GG_Q2_K) {
+            if (Linear.q2Ent == null) { Linear.q2Ent #= heap BlockGemm<Q2kBlock>(); Linear.q2Ent.setShapeDir(Linear.tuneDir); }
+            return Linear.q2Ent;
+        }
+        return null;
     }
 
-    /** Whether this weight's prefill takes the entry: a Q4_K weight resident in the entry's packing. */
-    boolean q4EntryServes() {
-        if (!Linear.q4EntryOn || this.packedTy != Quant.GG_Q4_K || this.cpuF16 || this.payloadDev == null) { return false; }
-        BlockGemm<Q4kBlock> op = Linear.q4Entry();
+    /** Whether the entry for `ty` reads llm's resident GPU layout: the file layout, not the split one. */
+    static boolean entryReadsGpu(int32 ty) { return !Quant.splitOn(ty); }
+
+    /** Whether this weight's prefill takes its format's entry: resident in the entry's packing. */
+    boolean entryServes() {
+        if (this.cpuF16 || this.payloadDev == null) { return false; }
+        QuantGemm op = Linear.entryFor(this.packedTy);
+        if (op == null) { return false; }
+        if (!op.packsRows() && !Linear.entryReadsGpu(this.packedTy)) { return false; }
         return this.x8Resident == op.packsRows() && (!this.x8Resident || Linear.cpuXWidth() == 8);
     }
+
+    /** The route name and its once-only bit for this weight's entry, batch or tile form. */
+    String entryName(boolean tile) { return this.packedTy == Quant.GG_Q4_K ? (tile ? "q4 entry tile" : "q4 entry") : (tile ? "k entry tile" : "k entry"); }
+    int64 entryBit(boolean tile) { return this.packedTy == Quant.GG_Q4_K ? (tile ? 18014398509481984L : 9007199254740992L) : (tile ? 72057594037927936L : 36028797018963968L); }
 
     void sayRoute(int64 bit, String name) {
         if ((Linear.routeSaid & bit) != 0) { return; }
@@ -3798,11 +3837,11 @@ public final class Linear extends InfModule {
             && WmmaKernel.fitsMw8(mw8Rows, (int64) this.outDim)
             && this.deqAdmitted();
         if (!this.x8Resident && (useWmma || useWmma6)) { this.ensureBatchOut((int32) tRows); }
-        if (this.q4EntryServes()) {
+        if (this.entryServes()) {
             Linear.ensureBtXp(this.act32Here());
-            BlockGemm<Q4kBlock> op = Linear.q4Entry();
+            QuantGemm op = Linear.entryFor(this.packedTy);
             this.ensureBatchOut((int32) op.tokensFor((int64) rows));
-            this.sayRoute(9007199254740992L, "q4 entry");
+            this.sayRoute(this.entryBit(false), this.entryName(false));
             op.run(QuantKernel.stream(), this.yBatch, this.payloadDev, Linear.btXp, (int64) rows, (int64) this.outDim,
                 (int64) this.inDim, false);
         } else if (f16Cpu) {
@@ -4507,9 +4546,10 @@ public final class Linear extends InfModule {
     void tileLaunch(KernelBuffer<float32> y, KernelBuffer<int8> packed,
             int64 rows, int64 outDim, boolean accum) {
         int64 cols = (int64) this.inDim;
-        if (this.packedTy == Quant.GG_Q4_K && Linear.q4EntryOn) {
-            this.sayRoute(18014398509481984L, "q4 entry tile");
-            Linear.q4Entry().run(QuantKernel.stream(), y, packed, Linear.btXp, rows, outDim, cols, accum);
+        QuantGemm ent = Linear.entryReadsGpu(this.packedTy) ? Linear.entryFor(this.packedTy) : null;
+        if (ent != null) {
+            this.sayRoute(this.entryBit(true), this.entryName(true));
+            ent.run(QuantKernel.stream(), y, packed, Linear.btXp, rows, outDim, cols, accum);
         } else if (this.packedTy == Quant.GG_Q4_K) {
             if (accum) {
                 TcTile.q4kQ8TcTileAccumNoSync(y, packed, Linear.btXp, rows, outDim, cols);
@@ -4579,8 +4619,9 @@ public final class Linear extends InfModule {
      *  `packed`, as {@link #prewarmTileAt} warms the unfused problem. */
     void tilePrewarm(KernelBuffer<int8> packed, int64 rows, int64 outDim) {
         int64 cols = (int64) this.inDim;
-        if (this.packedTy == Quant.GG_Q4_K && Linear.q4EntryOn) {
-            Linear.q4Entry().prewarm(QuantKernel.stream(), packed, Linear.btXp, rows, outDim, cols);
+        QuantGemm ent = Linear.entryReadsGpu(this.packedTy) ? Linear.entryFor(this.packedTy) : null;
+        if (ent != null) {
+            ent.prewarm(QuantKernel.stream(), packed, Linear.btXp, rows, outDim, cols);
         } else if (this.packedTy == Quant.GG_Q4_K) {
             TcTile.prewarmQ4(packed, Linear.btXp, rows, outDim, cols);
         } else if (this.packedTy == Quant.GG_Q6_K) {
@@ -4609,10 +4650,10 @@ public final class Linear extends InfModule {
      * projection at `rows`.
      */
     boolean prewarmTileAt(int32 rows) {
-        if (Linear.q4EntryOn && this.packedTy == Quant.GG_Q4_K) {
+        if (Linear.entryFor(this.packedTy) != null) {
             this.ensureDevice();
-            if (this.q4EntryServes()) {
-                BlockGemm<Q4kBlock> op = Linear.q4Entry();
+            if (this.entryServes()) {
+                QuantGemm op = Linear.entryFor(this.packedTy);
                 int64 t = op.tokensFor((int64) rows);
                 Linear.ensureBatchStage((int32) t, this.inDim);
                 op.prewarm(QuantKernel.stream(), this.payloadDev, Linear.btXp, (int64) rows, (int64) this.outDim, (int64) this.inDim);
