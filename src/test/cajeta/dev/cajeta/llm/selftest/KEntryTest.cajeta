@@ -18,9 +18,17 @@ public class KEntryTest {
     public KEntryTest() { return; }
 
     static String said = "";
+    static float32[] mags = heap float32[1];
 
-    /** Whether the entry should serve `ty` here: every K format, on the cpu and on a GPU (the split formats on llm's split rows). */
-    static boolean expected(int32 ty) { return true; }
+    /** True on the cpu. */
+    static boolean onCpu() { return heap BlockGemm<Q4kBlock>().packsRows(); }
+
+    /** Whether the entry should serve `ty` here: every format, except Q4_0 on the cpu (llm keeps no 8-row interleave for it) and Q5_0 on a GPU (the entry's plane is not llm's split). */
+    static boolean expected(int32 ty) {
+        if (ty == Quant.GG_Q4_0) { return !KEntryTest.onCpu(); }
+        if (ty == Quant.GG_Q5_0) { return KEntryTest.onCpu(); }
+        return true;
+    }
 
     /** The projection through the entry or the engine's int8 tile (coop off and the tile pinned where the engine has one: the f16 coop route sums another activation). */
     static #float32[] project(int32 ty, String file, boolean entry, int32 rows, boolean coop) {
@@ -57,47 +65,58 @@ public class KEntryTest {
         return #out;
     }
 
-    /** The float definition of the tiled fixture's projection: row `o` of the weight is fixture block `o % 8`, dequantized in `<file>.f32`. */
-    static #float32[] definition(String file, int32 rows) {
+    /** The float definition of the tiled fixture's projection: weight block `b` (`CI / be` a row) is fixture block `b % fixBlocks`, dequantized in `<file>.f32`. */
+    static #float32[] definition(int32 ty, String file, int32 rows) {
+        int64 be = (int64) Quant.blockElems(ty);
+        int64 per = (int64) LinearKernelRouteTest.CI / be;
         String f32 #= file.substring(0, (int32) file.byteLength() - 4) + ".f32";
         int8[] raw #= File.readAllBytes(LinearKernelRouteTest.KQ + f32);
+        int64 fixBlocks = (int64) raw.count() / 4L / be;
         int64 n = (int64) rows * (int64) LinearKernelRouteTest.CO;
         float32[] out #= heap float32[n];
+        float32[] mag #= heap float32[n];
         int64 t = 0L;
         while (t < (int64) rows) {
             int64 o = 0L;
             while (o < (int64) LinearKernelRouteTest.CO) {
                 float64 acc = 0.0;
+                float64 abs = 0.0;
                 int64 k = 0L;
                 while (k < (int64) LinearKernelRouteTest.CI) {
-                    int64 at = ((o % 8L) * 256L + k) * 4L;
+                    int64 at = (((o * per + k / be) % fixBlocks) * be + k % be) * 4L;
                     int32 bits = ((int32) raw[at] & 255) | (((int32) raw[at + 1L] & 255) << 8) | (((int32) raw[at + 2L] & 255) << 16) | (((int32) raw[at + 3L] & 255) << 24);
                     int64 xi = t * (int64) LinearKernelRouteTest.CI + k;
                     float64 x = (float64) ((float32) ((xi % 11L) - 5L) * 0.375f);
-                    acc = acc + x * (float64) Cajeta.bitsToF32(bits);
+                    float64 term = x * (float64) Cajeta.bitsToF32(bits);
+                    acc = acc + term;
+                    abs = abs + (term < 0.0 ? 0.0 - term : term);
                     k = k + 1L;
                 }
                 out[t * (int64) LinearKernelRouteTest.CO + o] = (float32) acc;
+                mag[t * (int64) LinearKernelRouteTest.CO + o] = (float32) abs;
                 o = o + 1L;
             }
             t = t + 1L;
         }
+        KEntryTest.mags #= mag;
         return #out;
     }
 
-    /** The entry at `rows` against the engine's first `rows` rows at a whole number of 64 (its tiles take whole tiles only), within 1e-3. Q3_K on a GPU, where the engine has no int8 batch route at this size, against the float definition within 2% (the activation's int8 rounding). */
+    /** The entry at `rows` against the engine's first `rows` rows at a whole number of 64 (its tiles take whole tiles only), within 1e-3; where the entry does not serve, the engine's own route (coop on) both times. On a GPU, Q3_K, Q8_0 and Q4_0, where the engine has no int8 batch route at this size, against the float definition within 2% of the sum of the terms' magnitudes (the activation's int8 rounding is at most 0.8% of it, and the terms cancel). */
     static void agree(int32 ty, String file, int32 rows) {
-        boolean byDef = ty == Quant.GG_Q3_K && !heap BlockGemm<Q4kBlock>().packsRows();
+        boolean byDef = !KEntryTest.onCpu() && (ty == Quant.GG_Q3_K || ty == Quant.GG_Q8_0 || ty == Quant.GG_Q4_0);
         float32 tol = byDef ? 0.02f : 0.001f;
-        float32[] a #= byDef ? KEntryTest.definition(file, rows) : KEntryTest.project(ty, file, false, (rows + 63) / 64 * 64, false);
+        boolean coop = !KEntryTest.expected(ty);
+        float32[] a #= byDef ? KEntryTest.definition(ty, file, rows) : KEntryTest.project(ty, file, false, (rows + 63) / 64 * 64, coop);
         String ra #= byDef ? "definition" : KEntryTest.said.clone();
-        float32[] b #= KEntryTest.project(ty, file, true, rows, false);
+        float32[] b #= KEntryTest.project(ty, file, true, rows, coop);
         int64 i = 0L;
         while (i < b.count()) {
             float32 d = a[i] - b[i];
             if (d < 0.0f) { d = 0.0f - d; }
             float32 m = a[i] < 0.0f ? 0.0f - a[i] : a[i];
-            if (d > tol * (1.0f + m)) { Assert.fail(file + " rows " + rows + " value " + i + ": entry " + b[i] + " against " + a[i] + " (engine " + ra + ", entry " + KEntryTest.said + ")"); }
+            if (byDef) { m = KEntryTest.mags[i]; }
+            if (d > tol * (1.0f + m)) { Assert.fail(file + " rows " + rows + " value " + i + ": entry " + b[i] + " against " + a[i] + " (engine " + ra + ", entry " + KEntryTest.said + ", scale " + m + ")"); }
             i = i + 1L;
         }
     }
@@ -113,4 +132,13 @@ public class KEntryTest {
 
     @Test
     public void q2kTakesItsEntryAndAgrees() { KEntryTest.agree(Quant.GG_Q2_K, "q2_k.bin", 37); KEntryTest.agree(Quant.GG_Q2_K, "q2_k.bin", 128); }
+
+    @Test
+    public void q80TakesItsEntryAndAgrees() { KEntryTest.agree(Quant.GG_Q8_0, "q8_0.bin", 37); KEntryTest.agree(Quant.GG_Q8_0, "q8_0.bin", 128); }
+
+    @Test
+    public void q50TakesItsEntryWhereTheLayoutMatchesAndAgrees() { KEntryTest.agree(Quant.GG_Q5_0, "q5_0.bin", 37); KEntryTest.agree(Quant.GG_Q5_0, "q5_0.bin", 128); }
+
+    @Test
+    public void q40TakesItsEntryWhereTheLayoutMatchesAndAgrees() { KEntryTest.agree(Quant.GG_Q4_0, "q4_0.bin", 37); KEntryTest.agree(Quant.GG_Q4_0, "q4_0.bin", 128); }
 }
