@@ -3448,6 +3448,293 @@ public final class AttnKernel {
         }
     }
 
+    /** {@link #attnFlashPrefillOnlineKernel} over 32 (query, head) pairs on 128 threads: 61 KB of shared memory, so it lowers where the 88 KB kernel does not (gpu-kernel-parity 16.2.2). */
+    @Kernel(targets = {"gpu"}) @FastMath @Wave(width = 32)
+    @Occupancy(maxThreads = 128)
+    public static void attnFlashPrefillOnline32Kernel(KernelBuffer<float32> out,
+            KernelBuffer<float32> q, KernelBuffer<float16> kPool,
+            KernelBuffer<float16> vPool, KernelBuffer<int32> pgTab, uint32 pgBase, uint32 rows, uint32 nH,
+            uint32 nKv, uint32 startPos, float32 scale) {
+        Shared<float16> qs = shared float16[4352];
+        Shared<float16> ql = shared float16[4352];
+        Shared<float16> ks = shared float16[8704];
+        Shared<float16> vs = shared float16[8704];
+        Shared<float32> ss = shared float32[2176];
+        Shared<float32> alpha = shared float32[32];
+        Shared<float32> lrow = shared float32[32];
+        Shared<float32> ones = shared float32[16];
+        uint32 tid = KernelThread.x();
+        uint32 lane = tid % 32;
+        uint32 wid = tid / 32;
+        uint32 wg = KernelThread.globalIdX() / 128;
+        uint32 group = nH / nKv;
+        uint32 qt = 32 / group;
+        uint32 nTiles = (rows + qt - 1) / qt;
+        uint32 qb = (nTiles - 1) - wg / nKv;
+        uint32 kvh = wg % nKv;
+        uint32 r0 = qb * qt;
+        uint32 kvDim = nKv * 128;
+        uint32 wr = wid / 2;
+        uint32 wc = wid % 2;
+        if (r0 < rows) {
+            uint32 lastPos = startPos + r0 + qt - 1;
+            if (lastPos > startPos + rows - 1) { lastPos = startPos + rows - 1; }
+            uint32 kEnd = lastPos + 1;
+            uint32 sp = tid / 4;
+            uint32 sd = (tid % 4) * 32;
+            uint32 sq = r0 + sp / group;
+            uint32 sh = kvh * group + sp % group;
+            uint32 di = 0;
+            while (di < 32) {
+                float32 qv = 0.0f;
+                if (sq < rows) {
+                    qv = q[(int64) sq * (int64) (nH * 128) + (int64) (sh * 128)
+                        + (int64) (sd + di)] * scale;
+                }
+                qs[sp * 136 + sd + di] = (float16) qv;
+                di = di + 1;
+            }
+            if (tid < 16) { ones[tid] = 1.0f; }
+            Barrier.workgroup();
+            di = 0;
+            while (di < 32) {
+                float32 qw = 0.0f;
+                if (sq < rows) {
+                    qw = q[(int64) sq * (int64) (nH * 128) + (int64) (sh * 128)
+                        + (int64) (sd + di)] * scale;
+                }
+                float32 qr = qw - (float32) qs[sp * 136 + sd + di];
+                ql[sp * 136 + sd + di] = (float16) (qr * 1024.0f);
+                di = di + 1;
+            }
+            Barrier.workgroup();
+
+            CooperativeMatrix<float16,16,16,0> qa;
+            CooperativeMatrix<float16,16,16,0> qla;
+            CooperativeMatrix<float16,16,16,1> kb;
+            CooperativeMatrix<float32,16,16,2> sacc;
+            CooperativeMatrix<float32,16,16,2> sres;
+            CooperativeMatrix<float16,16,16,0> pa;
+            CooperativeMatrix<float16,16,16,0> pla;
+            CooperativeMatrix<float16,16,16,1> vb;
+            CooperativeMatrix<float32,16,16,2> pl0;
+            CooperativeMatrix<float32,16,16,2> pl1;
+            CooperativeMatrix<float32,16,16,2> pl2;
+            CooperativeMatrix<float32,16,16,2> pl3;
+            CooperativeMatrix<float32,16,16,2> oA0;
+            CooperativeMatrix<float32,16,16,2> oA1;
+            CooperativeMatrix<float32,16,16,2> oA2;
+            CooperativeMatrix<float32,16,16,2> oA3;
+            CooperativeMatrix<float32,16,16,2> oB0;
+            CooperativeMatrix<float32,16,16,2> oB1;
+            CooperativeMatrix<float32,16,16,2> oB2;
+            CooperativeMatrix<float32,16,16,2> oB3;
+            oA0.splat(0.0f);
+            oA1.splat(0.0f);
+            oA2.splat(0.0f);
+            oA3.splat(0.0f);
+            oB0.splat(0.0f);
+            oB1.splat(0.0f);
+            oB2.splat(0.0f);
+            oB3.splat(0.0f);
+            uint32 kk = tid / 2;
+            uint32 kd = (tid % 2) * 64;
+            uint32 rr = tid / 4;
+            uint32 rk = (tid % 4) * 16;
+            uint32 rpos = startPos + r0 + rr / group;
+            if (r0 + rr / group >= rows) { rpos = startPos + rows - 1; }
+            float32 mrun = -1.0e30f;
+            float32 lrun = 0.0f;
+            uint32 sBase = wr * 1088 + wc * 32;
+            uint32 pBase = wr * 1152;
+            uint32 oDim = wc * 64;
+
+            uint32 blk = 0;
+            uint32 kb0 = 0;
+            while (kb0 < kEnd) {
+                uint32 kpos = kb0 + kk;
+                if (kpos >= kEnd) { kpos = kEnd - 1; }
+                int64 kOff = (int64) KvPage.row(pgTab, pgBase, kpos) * (int64) kvDim
+                    + (int64) (kvh * 128) + (int64) kd;
+                int64 sOff = (int64) (kk * 136 + kd);
+                int64 dq = 0L;
+                while (dq < 64L) {
+                    ks.vstore(sOff + dq, kPool.vload<8>(kOff + dq));
+                    vs.vstore(sOff + dq, vPool.vload<8>(kOff + dq));
+                    dq = dq + 8L;
+                }
+                Barrier.workgroup();
+                uint32 kt = 0;
+                while (kt < 2) {
+                    sacc.splat(0.0f);
+                    sres.splat(0.0f);
+                    uint32 kcol = (wc * 32 + kt * 16) * 136;
+                    uint32 kst = 0;
+                    while (kst < 8) {
+                        qa.load(qs, wr * 2176 + kst * 16, 0, 136);
+                        qla.load(ql, wr * 2176 + kst * 16, 0, 136);
+                        kb.load(ks, kcol + kst * 16, 1, 136);
+                        sacc.mma(qa, kb);
+                        sres.mma(qla, kb);
+                        kst = kst + 1;
+                    }
+                    sres.scaledAccumInto(sacc, ones[0], WaveVector.broadcast(0.0009765625f));
+                    sacc.store(ss, sBase + kt * 16, 0, 68);
+                    kt = kt + 1;
+                }
+                Barrier.workgroup();
+                float32 mx = -1.0e30f;
+                uint32 j = 0;
+                while (j < 16) {
+                    uint32 kabs = kb0 + rk + j;
+                    if (kabs <= rpos && kabs < kEnd) {
+                        float32 sv = ss[rr * 68 + rk + j];
+                        if (sv > mx) { mx = sv; }
+                    }
+                    j = j + 1;
+                }
+                float32 bmax = Wave.reduceMaxF32Segmented(mx, 4);
+                float32 mNew = mrun;
+                if (bmax > mNew) { mNew = bmax; }
+                float32 al = 0.0f;
+                if (mrun > -1.0e29f) { al = Math.exp(mrun - mNew); }
+                float32 psum = 0.0f;
+                j = 0;
+                while (j < 16) {
+                    uint32 kabs2 = kb0 + rk + j;
+                    float32 pv = 0.0f;
+                    if (kabs2 <= rpos && kabs2 < kEnd) {
+                        pv = Math.exp(ss[rr * 68 + rk + j] - mNew);
+                    }
+                    ks[rr * 72 + rk + j] = (float16) pv;
+                    ss[rr * 68 + rk + j] = pv;
+                    psum = psum + pv;
+                    j = j + 1;
+                }
+                float32 bsum = Wave.reduceSumF32Segmented(psum, 4);
+                lrun = lrun * al + bsum;
+                mrun = mNew;
+                if (tid % 4 == 0) { alpha[rr] = al; }
+                j = 0;
+                while (j < 16) {
+                    float32 phf = (float32) ks[rr * 72 + rk + j];
+                    ks[2304 + rr * 72 + rk + j] =
+                        (float16) ((ss[rr * 68 + rk + j] - phf) * 1024.0f);
+                    j = j + 1;
+                }
+                Barrier.workgroup();
+                if ((blk & 1) == 0) {
+                    oB0.splat(0.0f);
+                    oB1.splat(0.0f);
+                    oB2.splat(0.0f);
+                    oB3.splat(0.0f);
+                    pl0.splat(0.0f);
+                    pl1.splat(0.0f);
+                    pl2.splat(0.0f);
+                    pl3.splat(0.0f);
+                    uint32 ks2 = 0;
+                    while (ks2 < 4) {
+                        pa.load(ks, pBase + ks2 * 16, 0, 72);
+                        pla.load(ks, 2304 + pBase + ks2 * 16, 0, 72);
+                        uint32 vrow = (ks2 * 16) * 136 + oDim;
+                        vb.load(vs, vrow, 0, 136);
+                        oB0.mma(pa, vb);
+                        pl0.mma(pla, vb);
+                        vb.load(vs, vrow + 16, 0, 136);
+                        oB1.mma(pa, vb);
+                        pl1.mma(pla, vb);
+                        vb.load(vs, vrow + 32, 0, 136);
+                        oB2.mma(pa, vb);
+                        pl2.mma(pla, vb);
+                        vb.load(vs, vrow + 48, 0, 136);
+                        oB3.mma(pa, vb);
+                        pl3.mma(pla, vb);
+                        ks2 = ks2 + 1;
+                    }
+                    pl0.scaledAccumInto(oB0, ones[0], WaveVector.broadcast(0.0009765625f));
+                    pl1.scaledAccumInto(oB1, ones[0], WaveVector.broadcast(0.0009765625f));
+                    pl2.scaledAccumInto(oB2, ones[0], WaveVector.broadcast(0.0009765625f));
+                    pl3.scaledAccumInto(oB3, ones[0], WaveVector.broadcast(0.0009765625f));
+                    oA0.scaledAccumInto(oB0, alpha[wr * 16], WaveVector.broadcast(1.0f));
+                    oA1.scaledAccumInto(oB1, alpha[wr * 16], WaveVector.broadcast(1.0f));
+                    oA2.scaledAccumInto(oB2, alpha[wr * 16], WaveVector.broadcast(1.0f));
+                    oA3.scaledAccumInto(oB3, alpha[wr * 16], WaveVector.broadcast(1.0f));
+                } else {
+                    oA0.splat(0.0f);
+                    oA1.splat(0.0f);
+                    oA2.splat(0.0f);
+                    oA3.splat(0.0f);
+                    pl0.splat(0.0f);
+                    pl1.splat(0.0f);
+                    pl2.splat(0.0f);
+                    pl3.splat(0.0f);
+                    uint32 ks3 = 0;
+                    while (ks3 < 4) {
+                        pa.load(ks, pBase + ks3 * 16, 0, 72);
+                        pla.load(ks, 2304 + pBase + ks3 * 16, 0, 72);
+                        uint32 vrow = (ks3 * 16) * 136 + oDim;
+                        vb.load(vs, vrow, 0, 136);
+                        oA0.mma(pa, vb);
+                        pl0.mma(pla, vb);
+                        vb.load(vs, vrow + 16, 0, 136);
+                        oA1.mma(pa, vb);
+                        pl1.mma(pla, vb);
+                        vb.load(vs, vrow + 32, 0, 136);
+                        oA2.mma(pa, vb);
+                        pl2.mma(pla, vb);
+                        vb.load(vs, vrow + 48, 0, 136);
+                        oA3.mma(pa, vb);
+                        pl3.mma(pla, vb);
+                        ks3 = ks3 + 1;
+                    }
+                    pl0.scaledAccumInto(oA0, ones[0], WaveVector.broadcast(0.0009765625f));
+                    pl1.scaledAccumInto(oA1, ones[0], WaveVector.broadcast(0.0009765625f));
+                    pl2.scaledAccumInto(oA2, ones[0], WaveVector.broadcast(0.0009765625f));
+                    pl3.scaledAccumInto(oA3, ones[0], WaveVector.broadcast(0.0009765625f));
+                    oB0.scaledAccumInto(oA0, alpha[wr * 16], WaveVector.broadcast(1.0f));
+                    oB1.scaledAccumInto(oA1, alpha[wr * 16], WaveVector.broadcast(1.0f));
+                    oB2.scaledAccumInto(oA2, alpha[wr * 16], WaveVector.broadcast(1.0f));
+                    oB3.scaledAccumInto(oA3, alpha[wr * 16], WaveVector.broadcast(1.0f));
+                }
+                Barrier.workgroup();
+                blk = blk + 1;
+                kb0 = kb0 + 64;
+            }
+
+            if (tid % 4 == 0) { lrow[rr] = lrun; }
+            Barrier.workgroup();
+            boolean inB = (blk & 1) == 1;
+            uint32 slot = wid * 256;
+            uint32 fj = 0;
+            while (fj < 4) {
+                if (inB) {
+                    if (fj == 0) { oB0.store(ss, slot, 0, 16); }
+                    else if (fj == 1) { oB1.store(ss, slot, 0, 16); }
+                    else if (fj == 2) { oB2.store(ss, slot, 0, 16); }
+                    else { oB3.store(ss, slot, 0, 16); }
+                } else {
+                    if (fj == 0) { oA0.store(ss, slot, 0, 16); }
+                    else if (fj == 1) { oA1.store(ss, slot, 0, 16); }
+                    else if (fj == 2) { oA2.store(ss, slot, 0, 16); }
+                    else { oA3.store(ss, slot, 0, 16); }
+                }
+                uint32 e = lane;
+                while (e < 256) {
+                    uint32 pr = wr * 16 + e / 16;
+                    uint32 qi = r0 + pr / group;
+                    if (qi < rows) {
+                        uint32 hh = kvh * group + pr % group;
+                        float32 inv = 1.0f / lrow[pr];
+                        out[(int64) qi * (int64) (nH * 128) + (int64) (hh * 128)
+                            + (int64) (oDim + fj * 16 + e % 16)] = ss[slot + e] * inv;
+                    }
+                    e = e + 32;
+                }
+                fj = fj + 1;
+            }
+        }
+    }
+
     /**
      * The online flash prefill at llama.cpp's precision: the tile, block
      * walk and softmax of {@link #attnFlashPrefillOnlineKernel}, with the
@@ -4474,6 +4761,21 @@ public final class AttnKernel {
     /** The online prefill at f16 precision (attnFlashPrefillF16Kernel) where it
      *  is registered; off, the online kernel with its residual pairs. */
     static boolean attnF16On = true;
+    static int32 onlineQt = 0;
+    /** Pins the online route's member to `qt` query pairs (64 or 32); 0 takes the 64-pair kernel where it lowers, else the 32-pair one. */
+    public static void setPrefillOnlineQt(int32 qt) { AttnKernel.onlineQt = qt; }
+    public static int32 prefillOnlineQt() { return AttnKernel.onlineQt; }
+
+    /** The query pairs of the online member that serves a GQA group of `group` here, or 0 where none lowers or the pin's member does not. */
+    static int32 onlineMemberQt(int32 group) {
+        boolean w64 = KernelCap.here(KernelCap.K_FLASH_PREFILL_ONLINE) && 64 % group == 0;
+        boolean w32 = KernelCap.here(KernelCap.K_FLASH_PREFILL_ONLINE32) && 32 % group == 0;
+        if (AttnKernel.onlineQt == 32) { return w32 ? 32 : 0; }
+        if (AttnKernel.onlineQt == 64) { return w64 ? 64 : 0; }
+        if (w64) { return 64; }
+        if (w32) { return 32; }
+        return 0;
+    }
     public static void setPrefillF16(boolean on) { AttnKernel.attnF16On = on; }
     public static boolean prefillF16On() { return AttnKernel.attnF16On; }
 
@@ -4487,6 +4789,15 @@ public final class AttnKernel {
         if (AttnKernel.attnF16On && KernelCap.here(KernelCap.K_FLASH_PREFILL_F16)) {
             attnFlashPrefillF16Kernel.launch(s,
                 grid: [(uint32) (tiles * (int64) nKv)], block: [256])
+                (out, q, kPool, vPool, pgTab, (uint32) pgBase, (uint32) rows, (uint32) nH, (uint32) nKv,
+                 (uint32) startPos, scale);
+            return;
+        }
+        int32 group = nH / nKv;
+        if (AttnKernel.onlineMemberQt(group) == 32) {
+            int64 t32 = ((int64) rows + (int64) (32 / group) - 1L) / (int64) (32 / group);
+            attnFlashPrefillOnline32Kernel.launch(s,
+                grid: [(uint32) (t32 * (int64) nKv)], block: [128])
                 (out, q, kPool, vPool, pgTab, (uint32) pgBase, (uint32) rows, (uint32) nH, (uint32) nKv,
                  (uint32) startPos, scale);
             return;
@@ -4798,11 +5109,10 @@ public final class AttnKernel {
      *  Either online kernel serves it; the f16 one alone does on gfx1151, where
      *  the 88 KB residual kernel does not lower. */
     public static boolean prefillOnlineServes(int32 nH, int32 nKv, int32 hd) {
-        boolean kernel = KernelCap.here(KernelCap.K_FLASH_PREFILL_ONLINE)
+        if (!AttnKernel.attnTileOn || !AttnKernel.attnOnlineOn || !AttnKernel.tileServes(nH, nKv, hd)) { return false; }
+        boolean kernel = AttnKernel.onlineMemberQt(nH / nKv) != 0
             || (AttnKernel.attnF16On && KernelCap.here(KernelCap.K_FLASH_PREFILL_F16));
-        return AttnKernel.attnTileOn && AttnKernel.attnOnlineOn
-            && AttnKernel.tileServes(nH, nKv, hd) && kernel
-            && AttnKernel.prefillTilePays(nH, nKv, hd);
+        return kernel && AttnKernel.prefillTilePays(nH, nKv, hd);
     }
 
     static boolean tileServes(int32 nH, int32 nKv, int32 hd) {
