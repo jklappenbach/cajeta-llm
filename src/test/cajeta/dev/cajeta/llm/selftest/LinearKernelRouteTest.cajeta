@@ -27,6 +27,7 @@ import cajeta.io.file.Path;
 import dev.cajeta.llm.io.WmmaKernel;
 import cajeta.xpu.KernelManifest;
 import cajeta.xpu.KernelBuffer;
+import dev.cajeta.ml.kernels.tune.TuneMode;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.KernelResourceDescriptor;
 import cajeta.lang.Optional;
@@ -1473,6 +1474,172 @@ public class LinearKernelRouteTest {
         boolean fits = ty == Quant.GG_Q6_K ? TcTile.fits6(128L, o, i) : TcTile.fits(128L, o, i);
         if (usable && fits && !cap.saw("batch-route", route)) {
             Assert.fail(fixture + ": expected " + route + ", saw " + cap.namesOf("batch-route"));
+        }
+    }
+
+    /** gpu-kernel-parity 17.2.1 — the tile-or-coop answer decides the route where coop rivals the tiles: pinned to the
+     *  tile a Q5_K projection batches on its tile, pinned to coop on the coop GEMM, and both match serial. */
+    @Test
+    public void thePinnedTileOrCoopAnswerPicksTheRoute() {
+        if (!LinearKernelRouteTest.coopHereOrSay()) { return; }
+        if (!Linear.coopRivalsTiles()) { DeviceSkip.cannot("coop rivals no tile on " + Device.activeBackend()); return; }
+        Linear.setMatrixCoresPay(1);
+        Linear.setTileBeatsDeq(1);
+        Linear.setDeqAuto(false);
+        Linear.setDeqPrefill(false);
+        try {
+            LinearKernelRouteTest.pinnedCase(1, "q5 tcTile");
+            LinearKernelRouteTest.pinnedCase(2, "coop q5_k");
+        } finally {
+            Linear.setMatrixCoresPay(0);
+            Linear.setTileBeatsDeq(0);
+        }
+    }
+
+    static void pinnedCase(int32 pin, String route) {
+        Linear lin #= LinearKernelRouteTest.tiled(Quant.GG_Q5_K, "q5_k.bin");
+        lin.pinTileOverCoop(pin);
+        Linear.resetRouteSaid();
+        PrefillTap cap = heap PrefillTap();
+        Diag.register(cap);
+        LinearKernelRouteTest.checkBatchedFromDevice(lin, 128, 0.01, "q5_k pin " + pin);
+        Diag.register(null);
+        if (!cap.saw("batch-route", route)) {
+            Assert.fail("q5_k pinned " + pin + ": expected " + route + ", saw " + cap.namesOf("batch-route"));
+        }
+    }
+
+    /** gpu-kernel-parity 17.2.1 — where coop rivals the tiles, timing a shape answers tile or coop and leaves no
+     *  stage behind; where it does not, the tile serves untimed. */
+    @Test
+    public void timingTheTileAgainstCoopAnswersAndClearsTheStage() {
+        if (!LinearKernelRouteTest.coopHereOrSay()) { return; }
+        Linear lin #= LinearKernelRouteTest.tiled(Quant.GG_Q5_K, "q5_k.bin");
+        Linear.setMatrixCoresPay(1);
+        Linear.setTileBeatsDeq(1);
+        try {
+            if (!Linear.coopRivalsTiles()) {
+                Assert.isTrue(lin.tileOverCoop());
+                Assert.equals(0L, (int64) lin.tileOverCoopState());
+                return;
+            }
+            lin.timeTileOverCoop(128L);
+            int32 st = lin.tileOverCoopState();
+            Assert.isTrue(st == 1 || st == 2);
+            Assert.isFalse(Linear.batchStageHeld());
+        } finally {
+            Linear.setMatrixCoresPay(0);
+            Linear.setTileBeatsDeq(0);
+        }
+    }
+
+    /** gpu-kernel-parity 17.2.1 — with no store and untimed, the answer is coop, the route measured before the choice. */
+    @Test
+    public void anUntimedShapeKeepsCoop() {
+        if (!LinearKernelRouteTest.coopHereOrSay()) { return; }
+        if (!Linear.coopRivalsTiles()) { DeviceSkip.cannot("coop rivals no tile on " + Device.activeBackend()); return; }
+        Linear lin #= LinearKernelRouteTest.tiled(Quant.GG_Q5_K, "q5_k.bin");
+        TuneMode.setUntimed(true);
+        try {
+            lin.timeTileOverCoop(128L);
+            Assert.equals(2L, (int64) lin.tileOverCoopState());
+            Assert.isFalse(lin.tileOverCoop());
+        } finally {
+            TuneMode.setUntimed(false);
+        }
+    }
+
+    /** gpu-kernel-parity 17.2.1 — where coop rivals the tiles but is switched off, the tiles stay closed, pinned or not. */
+    @Test
+    public void withCoopOffTheRivalledTilesStayClosed() {
+        if (!LinearKernelRouteTest.coopHereOrSay()) { return; }
+        if (!Linear.coopRivalsTiles()) { DeviceSkip.cannot("coop rivals no tile on " + Device.activeBackend()); return; }
+        Linear lin #= LinearKernelRouteTest.tiled(Quant.GG_Q5_K, "q5_k.bin");
+        Linear.setCoop(false);
+        try {
+            lin.pinTileOverCoop(1);
+            Assert.isFalse(lin.tileOverCoop());
+            lin.pinTileOverCoop(0);
+            lin.timeTileOverCoop(128L);
+            Assert.equals(0L, (int64) lin.tileOverCoopState());
+        } finally {
+            Linear.setCoop(true);
+        }
+    }
+
+    /** gpu-kernel-parity 17.2.1 — a shape's timed answer is kept in the tune store, so a fresh weight recalls it. */
+    @Test
+    public void aTimedAnswerIsRecalledFromTheStore() {
+        if (!LinearKernelRouteTest.coopHereOrSay()) { return; }
+        if (!Linear.coopRivalsTiles()) { DeviceSkip.cannot("coop rivals no tile on " + Device.activeBackend()); return; }
+        Path dir #= Path.of("tmp/tile-coop-tune");
+        dir.mkdirs();
+        Linear.setTuneDir("tmp/tile-coop-tune");
+        Linear.setMatrixCoresPay(1);
+        Linear.setTileBeatsDeq(1);
+        Linear a #= LinearKernelRouteTest.tiled(Quant.GG_Q5_K, "q5_k.bin");
+        try {
+            a.forgetTileOverCoop();
+            a.timeTileOverCoop(128L);
+            int32 st = a.tileOverCoopState();
+            Assert.isTrue(st == 1 || st == 2);
+            Assert.isTrue(a.tileOverCoopStored());
+            Linear b #= LinearKernelRouteTest.tiled(Quant.GG_Q5_K, "q5_k.bin");
+            b.tileOverCoop();
+            Assert.equals((int64) st, (int64) b.tileOverCoopState());
+        } finally {
+            a.forgetTileOverCoop();
+            Linear.setTuneDir("");
+            Linear.setMatrixCoresPay(0);
+            Linear.setTileBeatsDeq(0);
+        }
+    }
+
+    /** gpu-kernel-parity 17.2.1 — where the int8 deq route serves the shape, the tile is timed against it, not coop,
+     *  and a widened copy timed and beaten is released. */
+    @Test
+    public void aShapeTheDeqRouteServesIsTimedAgainstDeq() {
+        if (!LinearKernelRouteTest.coopHereOrSay()) { return; }
+        if (!Linear.coopRivalsTiles()) { DeviceSkip.cannot("coop rivals no tile on " + Device.activeBackend()); return; }
+        Linear lin #= LinearKernelRouteTest.tiledAt(Quant.GG_Q3_K, "q3_k.bin", 2048, 128);
+        boolean autoWas = Linear.deqAutoOn();
+        Linear.setDeqAuto(true);
+        Linear.setMatrixCoresPay(1);
+        Linear.setTileBeatsDeq(1);
+        PrefillTap cap = heap PrefillTap();
+        try {
+            if (!lin.deqRouteAt(128L)) { DeviceSkip.noKernel("q3kWmmaDeqMw8Kernel", Device.activeBackend()); return; }
+            if (!lin.tileFitsAt(128L)) { DeviceSkip.cannot("no q3_k tile member fits 128x128x2048"); return; }
+            Diag.register(cap);
+            lin.timeTileOverCoop(128L);
+        } finally {
+            Diag.register(null);
+            Linear.setDeqAuto(autoWas);
+            Linear.setMatrixCoresPay(0);
+            Linear.setTileBeatsDeq(0);
+        }
+        Assert.equals(1L, (int64) cap.countOf("tile-over-coop"));
+        Assert.isTrue(cap.saw("tile-over-coop", "tile") || cap.saw("tile-over-coop", "deq"));
+        Assert.isTrue(lin.deqHeld() == (lin.tileOverCoopState() == 2));
+    }
+
+    /** gpu-kernel-parity 17.2.1 — where coop rivals the tiles, a weight answered coop refuses a batch staged as its
+     *  int8 pack alone (coop reads the f32 source, which a packed GLU never wrote), and one answered tile takes it. */
+    @Test
+    public void aCoopAnsweredWeightRefusesAPackOnlyBatch() {
+        if (!LinearKernelRouteTest.coopHereOrSay()) { return; }
+        if (!Linear.coopRivalsTiles()) { DeviceSkip.cannot("coop rivals no tile on " + Device.activeBackend()); return; }
+        Linear lin #= LinearKernelRouteTest.tiled(Quant.GG_Q5_K, "q5_k.bin");
+        Linear.setMatrixCoresPay(1);
+        Linear.setTileBeatsDeq(1);
+        try {
+            lin.pinTileOverCoop(2);
+            Assert.isFalse(lin.takesPackedBatch(128));
+            lin.pinTileOverCoop(1);
+            Assert.isTrue(lin.takesPackedBatch(128));
+        } finally {
+            Linear.setMatrixCoresPay(0);
+            Linear.setTileBeatsDeq(0);
         }
     }
 

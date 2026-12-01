@@ -15,6 +15,7 @@ import cajeta.io.file.OpenMode;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.KernelStream;
 import cajeta.xpu.Autotune;
+import cajeta.io.file.Path;
 import cajeta.xpu.KernelManifest;
 import cajeta.lang.Optional;
 import dev.cajeta.llm.LlmException;
@@ -2292,7 +2293,7 @@ public final class Linear extends InfModule {
      *  (2026-10-24 15:59). */
     boolean q5TileRoute() {
         return this.packedTy == Quant.GG_Q5_K && Linear.avQ5Tc
-            && Linear.wmmaOn && Linear.tcOn && !Linear.vulkanOffTiles()
+            && Linear.wmmaOn && Linear.tcOn && this.tileOverCoop()
             && !this.slotMode && this.winStage == null;
     }
 
@@ -2305,21 +2306,21 @@ public final class Linear extends InfModule {
      *  stage would be f16 only. */
     boolean q3TileRoute() {
         return this.packedTy == Quant.GG_Q3_K && Linear.avQ3Tc
-            && Linear.wmmaOn && Linear.tcOn && !Linear.vulkanOffTiles()
+            && Linear.wmmaOn && Linear.tcOn && this.tileOverCoop()
             && !this.slotMode && this.winStage == null;
     }
 
     /** {@link #q5TileRoute} for Q2_K (15.2.15.3.4), a coop-routed format too. */
     boolean q2TileRoute() {
         return this.packedTy == Quant.GG_Q2_K && Linear.avQ2Tc
-            && Linear.wmmaOn && Linear.tcOn && !Linear.vulkanOffTiles()
+            && Linear.wmmaOn && Linear.tcOn && this.tileOverCoop()
             && !this.slotMode && this.winStage == null;
     }
 
     /** {@link #q5TileRoute} for Q8_0 (15.2.15.3.4), a coop-routed format too. */
     boolean q8TileRoute() {
         return this.packedTy == Quant.GG_Q8_0 && Linear.avQ8Tc
-            && Linear.wmmaOn && Linear.tcOn && !Linear.vulkanOffTiles()
+            && Linear.wmmaOn && Linear.tcOn && this.tileOverCoop()
             && !this.slotMode && this.winStage == null;
     }
     // f16 twin of the staged batch activations, converted LAZILY on the
@@ -3030,7 +3031,174 @@ public final class Linear extends InfModule {
     static boolean vkTileOpen = false;
     /** Lets vulkan take the int8 tile GEMMs, which it is kept off by name (15.2.21.9.4.2's measurement arm). */
     public static void setVulkanTileRoutes(boolean on) { Linear.vkTileOpen = on; }
-    static boolean vulkanOffTiles() { return Linear.backendIsVulkan() && !Linear.vkTileOpen; }
+    /** True where the tiles open only by a shape's timing against coop, the batched route for every format there:
+     *  Vulkan, whose native batch GEMMs stay held (useWmma, useWmma6). The vktile arm opens the tiles. */
+    public static boolean coopRivalsTiles() { return Linear.backendIsVulkan() && !Linear.vkTileOpen; }
+
+    /** 0 until answered, 1 where the tile takes this weight's batched GEMM, 2 where its rival (deq or coop) does. */
+    int32 tileVsCoop = 0;
+
+    /** Pins {@link #tileOverCoop} (1 tile, 2 coop, 0 to ask the store and the timing again); tests. */
+    public void pinTileOverCoop(int32 v) { this.tileVsCoop = v; }
+
+    /** The answer {@link #tileOverCoop} holds: 0 unanswered, 1 tile, 2 coop. */
+    public int32 tileOverCoopState() { return this.tileVsCoop; }
+
+    /** Whether the tile takes this weight's batched GEMM: always where coop does not rival it, never where it does
+     *  and is switched off, else the shape's remembered or timed answer, coop until {@link #timeTileOverCoop} answers. */
+    public boolean tileOverCoop() {
+        if (!Linear.coopRivalsTiles()) { return true; }
+        if (!Linear.coopOn) { return false; }
+        if (this.tileVsCoop == 0) {
+            String knob #= this.tileCoopKnob();
+            String bid #= this.tileCoopBuildId();
+            this.tileVsCoop = Linear.recalled(knob, bid);
+        }
+        return this.tileVsCoop == 1;
+    }
+
+    /** Whether this weight's batched GEMM at `rows` reads only the int8 pack, so a batch staged packed with no f32
+     *  source written may feed it. */
+    public boolean takesPackedBatch(int32 rows) {
+        if (!Linear.coopRivalsTiles() || !Linear.coopOn) { return true; }
+        int64 r = ((int64) rows + 127L) / 128L * 128L;
+        if (this.tcAdmits() && this.tileServes(r, (int64) this.outDim)) { return true; }
+        return this.deqRouteAt(r);
+    }
+
+    /** Drops this shape's stored tile-or-coop answer and the one held here. */
+    public void forgetTileOverCoop() {
+        if (Linear.tuneDir.byteLength() > 0) {
+            String knob #= this.tileCoopKnob();
+            Autotune.invalidate(Linear.tuneDir, knob);
+        }
+        this.tileVsCoop = 0;
+    }
+
+    /** True where the tune store on disk holds this shape's answer for the current kernels. */
+    public boolean tileOverCoopStored() {
+        if (Linear.tuneDir.byteLength() == 0) { return false; }
+        String knob #= this.tileCoopKnob();
+        String bid #= this.tileCoopBuildId();
+        String slot #= Autotune.slotOf(knob, bid);
+        String key #= Autotune.deviceKey();
+        Path f #= Path.of(Linear.tuneDir + "/" + key + "/" + slot + ".for");
+        return f.exists();
+    }
+
+    #String tileCoopKnob() {
+        String k #= "tileOverCoop-" + this.packedTy + "-" + this.outDim + "x" + this.inDim;
+        return #k;
+    }
+
+    #String tileCoopBuildId() {
+        String t #= TcTile.Q4_KERNEL;
+        if (this.packedTy == Quant.GG_Q6_K) { t #= TcTile.Q6_KERNEL; }
+        if (this.packedTy == Quant.GG_Q5_K) { t #= TcTile.Q5_KERNEL; }
+        if (this.packedTy == Quant.GG_Q3_K) { t #= TcTile.Q3_KERNEL; }
+        if (this.packedTy == Quant.GG_Q8_0) { t #= TcTile.Q8_KERNEL; }
+        if (this.packedTy == Quant.GG_Q2_K) { t #= TcTile.Q2_KERNEL; }
+        String b #= Linear.choiceBuildId(t, "q4kF16CoopX3Kernel");
+        return #b;
+    }
+
+    /** True where this weight's format has a tile member that fits `rows` by its shape. */
+    public boolean tileFitsAt(int64 rows) {
+        int64 o = (int64) this.outDim;
+        int64 i = (int64) this.inDim;
+        int32 t = this.packedTy;
+        if (t == Quant.GG_Q4_K) { return Linear.avQ4Tc && TcTile.fits(rows, o, i); }
+        if (t == Quant.GG_Q6_K) { return Linear.avQ6Tc && TcTile.fits6(rows, o, i); }
+        if (t == Quant.GG_Q5_K) { return Linear.avQ5Tc && TcTile.fits5(rows, o, i); }
+        if (t == Quant.GG_Q3_K) { return Linear.avQ3Tc && TcTile.fits3(rows, o, i); }
+        if (t == Quant.GG_Q8_0) { return Linear.avQ8Tc && TcTile.fits8(rows, o, i); }
+        if (t == Quant.GG_Q2_K) { return Linear.avQ2Tc && TcTile.fits2(rows, o, i); }
+        return false;
+    }
+
+    /** The tile launch for this weight's format at `rows` (a multiple of 128), or false where its format has none. */
+    boolean tileLaunchNoSync(int64 rows) {
+        int64 o = (int64) this.outDim;
+        int64 i = (int64) this.inDim;
+        if (this.packedTy == Quant.GG_Q4_K) { TcTile.q4kQ8TcTileLaunchNoSync(this.yBatch, this.payloadDev, Linear.btXp, rows, o, i); return true; }
+        if (this.packedTy == Quant.GG_Q6_K) { TcTile.q6kQ8TcTileLaunchNoSync(this.yBatch, this.payloadDev, Linear.btXp, rows, o, i); return true; }
+        if (this.packedTy == Quant.GG_Q5_K) { TcTile.q5kQ8TcTileLaunchNoSync(this.yBatch, this.payloadDev, Linear.btXp, rows, o, i); return true; }
+        if (this.packedTy == Quant.GG_Q3_K) { TcTile.q3kQ8TcTileLaunchNoSync(this.yBatch, this.payloadDev, Linear.btXp, rows, o, i); return true; }
+        if (this.packedTy == Quant.GG_Q8_0) { TcTile.q80Q8TcTileLaunchNoSync(this.yBatch, this.payloadDev, Linear.btXp, rows, o, i); return true; }
+        if (this.packedTy == Quant.GG_Q2_K) { TcTile.q2kQ8TcTileLaunchNoSync(this.yBatch, this.payloadDev, Linear.btXp, rows, o, i); return true; }
+        return false;
+    }
+
+    /** Answers {@link #tileOverCoop} by timing the tile against its rival (deq where it serves, else coop) over a
+     *  synthetic `rows`-row batch, remembered in the tune store; the rival when untimed. Clears the stage after. */
+    public void timeTileOverCoop(int64 rows) {
+        if (!Linear.coopRivalsTiles() || !Linear.coopOn) { return; }
+        this.tileOverCoop();
+        if (this.tileVsCoop != 0) { return; }
+        Linear.ensureKernelAvail();
+        if (!this.tileFitsAt(rows)) { return; }
+        boolean deq = this.deqRouteAt(rows);
+        boolean coopFits = QuantKernel.coopColsOk(this.packedTy, (int64) this.inDim) && (int64) this.outDim % 128L == 0L;
+        if (TuneMode.skipTiming(Linear.tuneDir) || (!deq && !coopFits)) {
+            this.tileVsCoop = 2;
+            return;
+        }
+        boolean widened = deq && this.deqDev == null;
+        int64 n = rows * (int64) this.inDim;
+        KernelBuffer<float32> src #= heap KernelBuffer<float32>((uint64) n);
+        this.ensureDevice();
+        if (deq) { this.ensureDeq(); } else { this.ensureCoopW(); }
+        this.ensureBatchOut((int32) rows);
+        Linear.stageBatchFromDevice(src, (int32) rows, this.inDim, Linear.nextStageTag());
+        Linear.ensureBtXp(this.act32Here());
+        if (!deq) { Linear.ensureBtXh(rows); }
+        KernelStream s = QuantKernel.stream();
+        int64 tBest = 0L - 1L;
+        int64 cBest = 0L - 1L;
+        int32 round = 0;
+        while (round < 4) {
+            s.sync();
+            int64 t0 = Clock.nanoTime();
+            this.tileLaunchNoSync(rows);
+            s.sync();
+            int64 t1 = Clock.nanoTime();
+            if (deq) {
+                this.deqLaunchNoSync(rows, false);
+            } else {
+                QuantKernel.coopBatchLaunchNoSync(this.packedTy, this.yBatch, this.coopW, Linear.btXh, rows,
+                    (int64) this.outDim, (int64) this.inDim);
+            }
+            s.sync();
+            int64 t2 = Clock.nanoTime();
+            if (round > 0) {
+                if (tBest < 0L || t1 - t0 < tBest) { tBest = t1 - t0; }
+                if (cBest < 0L || t2 - t1 < cBest) { cBest = t2 - t1; }
+            }
+            round = round + 1;
+        }
+        Linear.clearBatchStage();
+        this.tileVsCoop = (tBest >= 0L && tBest < cBest) ? 1 : 2;
+        if (this.tileVsCoop == 1 && widened) { this.dropDeq(); }
+        String rival #= deq ? "deq" : "coop";
+        Diag.emit("tile-over-coop", 0 - 1, this.tileVsCoop == 1 ? "tile" : rival, tBest, cBest,
+            (int64) this.packedTy, (int64) this.outDim, (int64) this.inDim, rows);
+        if (Linear.tuneDir.byteLength() > 0) {
+            String knob #= this.tileCoopKnob();
+            String bid #= this.tileCoopBuildId();
+            Autotune.rememberFor(Linear.tuneDir, knob, this.tileVsCoop, bid);
+        }
+    }
+
+    /** Forgets the batch stage, so the next consumer stages afresh and nothing keeps the source. */
+    static void clearBatchStage() {
+        Linear.btXhSrc #= null;
+        Linear.btXhDone = false;
+        Linear.btXpDone = false;
+        Linear.btTag = 0L - 1L;
+    }
+
+    /** True while a batch stage holds a device source; tests. */
+    public static boolean batchStageHeld() { return Linear.btXhSrc != null; }
 
     static boolean backendIsVulkan() {
         if (!Linear.vkBeSet) {
@@ -3822,7 +3990,7 @@ public final class Linear extends InfModule {
         // answers no, which is what keeps the cpu prefill on its routes
         // without naming the backend.
         boolean tcShape = Linear.wmmaOn && Linear.tcOn
-            && !Linear.vulkanOffTiles()
+            && this.tileOverCoop()
             && !this.slotMode && this.winStage == null
             && Linear.matrixCoresPay() && Linear.tilePreferred();
         boolean useTc = tcShape && Linear.avQ4Tc
@@ -3882,26 +4050,11 @@ public final class Linear extends InfModule {
         // only pad output rows read the pad rows, and matmulInto reads
         // back `rows`.
         int64 mw8Rows = ((int64) rows + 127L) / 128L * 128L;
-        boolean useDeq5 = Linear.deqFor(this.packedTy) && Linear.wmmaOn && !useTc5
-            && this.packedTy == Quant.GG_Q5_K && Linear.avQ5Mw8
-            && WmmaKernel.fitsMw8(mw8Rows, (int64) this.outDim)
-            && this.deqAdmitted();
-        // Q8_0, Q5_0 and Q4_0 share one GEMM; the widen has already
-        // erased the value encoding, and 7.4.2 gave all three the same
-        // two-byte scale stride.
-        boolean useDeq8 = Linear.deqFor(this.packedTy) && Linear.wmmaOn && !useTc8
-            && this.symPacked() && Linear.avQ80Mw8
-            && WmmaKernel.fitsMw8(mw8Rows, (int64) this.outDim)
-            && WmmaKernel.fitsMw8ColsSym((int64) this.inDim)
-            && this.deqAdmitted();
-        boolean useDeq2 = Linear.deqFor(this.packedTy) && Linear.wmmaOn && !useTc2
-            && this.packedTy == Quant.GG_Q2_K && Linear.avQ2Mw8
-            && WmmaKernel.fitsMw8(mw8Rows, (int64) this.outDim)
-            && this.deqAdmitted();
-        boolean useDeq3 = Linear.deqFor(this.packedTy) && Linear.wmmaOn && !useTc3
-            && this.packedTy == Quant.GG_Q3_K && Linear.avQ3Mw8
-            && WmmaKernel.fitsMw8(mw8Rows, (int64) this.outDim)
-            && this.deqAdmitted();
+        boolean deqAt = !useTc5 && !useTc8 && !useTc2 && !useTc3 && this.deqRouteAt(mw8Rows);
+        boolean useDeq5 = deqAt && this.packedTy == Quant.GG_Q5_K;
+        boolean useDeq8 = deqAt && this.symPacked();
+        boolean useDeq2 = deqAt && this.packedTy == Quant.GG_Q2_K;
+        boolean useDeq3 = deqAt && this.packedTy == Quant.GG_Q3_K;
         if (!this.x8Resident && (useWmma || useWmma6)) { this.ensureBatchOut((int32) tRows); }
         if (coopHere && !this.x8Resident && (useTc || useTc6 || useTc5 || useTc3 || useTc2 || useTc8 || useWmma || useWmma6
                 || useDeq5 || useDeq8 || useDeq2 || useDeq3)) {
@@ -4087,81 +4240,10 @@ public final class Linear extends InfModule {
                     Linear.btXp, tRows, (int64) this.outDim,
                     (int64) this.inDim);
             }
-        } else if (useDeq5) {
+        } else if (useDeq5 || useDeq8 || useDeq2 || useDeq3) {
             this.ensureDeq();
             this.ensureBatchOut((int32) mw8Rows);
-            if (Linear.part32On) {
-                this.sayRoute(2097152L, "q5_k deqMw8Part");
-                WmmaKernel.q5kWmmaDeqMw8PartLaunch(this.yBatch,
-                    this.payloadDev, this.deqDev, Linear.btXp,
-                    mw8Rows, (int64) this.outDim,
-                    (int64) this.inDim);
-            } else {
-                this.sayRoute(2097152L, "q5_k deqMw8");
-                WmmaKernel.q5kWmmaDeqMw8Launch(this.yBatch,
-                    this.payloadDev, this.deqDev, Linear.btXp,
-                    mw8Rows, (int64) this.outDim,
-                    (int64) this.inDim);
-            }
-        } else if (useDeq8) {
-            this.ensureDeq();
-            this.ensureBatchOut((int32) mw8Rows);
-            int32 symBit = 4194304;
-            String symNm = "q8_0";
-            if (this.packedTy == Quant.GG_Q5_0) {
-                symBit = 8192; symNm = "q5_0";
-            }
-            if (this.packedTy == Quant.GG_Q4_0) {
-                symBit = 16384; symNm = "q4_0";
-            }
-            // 7.4.2: the header source is the compact scale image, not
-            // the weight — one f16 per 32-element block, so the stride
-            // is 2 for all three formats and the padded columns have a
-            // scale to read.
-            int64 symCols = this.deqCols();
-            if (Linear.part32On) {
-                this.sayRoute(symBit, symNm + " deqMw8Part");
-                WmmaKernel.symWmmaDeqMw8PartLaunch(this.yBatch,
-                    this.scaleDev, this.deqDev, Linear.btXp,
-                    mw8Rows, (int64) this.outDim, symCols, 2L);
-            } else {
-                this.sayRoute(symBit, symNm + " deqMw8");
-                WmmaKernel.symWmmaDeqMw8Launch(this.yBatch,
-                    this.scaleDev, this.deqDev, Linear.btXp,
-                    mw8Rows, (int64) this.outDim, symCols, 2L);
-            }
-        } else if (useDeq2) {
-            this.ensureDeq();
-            this.ensureBatchOut((int32) mw8Rows);
-            if (Linear.part32On) {
-                this.sayRoute(8388608L, "q2_k deqMw8Part");
-                WmmaKernel.q2kWmmaDeqMw8PartLaunch(this.yBatch,
-                    this.payloadDev, this.deqDev, Linear.btXp,
-                    mw8Rows, (int64) this.outDim,
-                    (int64) this.inDim);
-            } else {
-                this.sayRoute(8388608L, "q2_k deqMw8");
-                WmmaKernel.q2kWmmaDeqMw8Launch(this.yBatch,
-                    this.payloadDev, this.deqDev, Linear.btXp,
-                    mw8Rows, (int64) this.outDim,
-                    (int64) this.inDim);
-            }
-        } else if (useDeq3) {
-            this.ensureDeq();
-            this.ensureBatchOut((int32) mw8Rows);
-            if (Linear.part32On) {
-                this.sayRoute(16777216L, "q3_k deqMw8Part");
-                WmmaKernel.q3kWmmaDeqMw8PartLaunch(this.yBatch,
-                    this.payloadDev, this.deqDev, Linear.btXp,
-                    mw8Rows, (int64) this.outDim,
-                    (int64) this.inDim);
-            } else {
-                this.sayRoute(16777216L, "q3_k deqMw8");
-                WmmaKernel.q3kWmmaDeqMw8Launch(this.yBatch,
-                    this.payloadDev, this.deqDev, Linear.btXp,
-                    mw8Rows, (int64) this.outDim,
-                    (int64) this.inDim);
-            }
+            this.deqLaunchNoSync(mw8Rows, true);
         } else if (coopHere) {
             // The f16 COOPMAT GEMM (matrix cores; llama.cpp's own
             // architecture), now for EVERY quantization the engine
@@ -4559,10 +4641,12 @@ public final class Linear extends InfModule {
      *  projection (1.8.3): the switch, the kernel, the measured probe,
      *  and neither a slot nor an expert window. The shape is asked
      *  separately. */
-    boolean tcAdmits() {
+    boolean tcAdmits() { return this.tcAdmitsShape() && this.tileOverCoop(); }
+
+    /** {@link #tcAdmits} before the tile-or-coop answer: what the prewarm and the timing ask. */
+    boolean tcAdmitsShape() {
         Linear.ensureKernelAvail();
         return Linear.wmmaOn && Linear.tcOn && Linear.avQ4Tc
-            && !Linear.backendIsVulkan()
             && !this.slotMode && this.winStage == null
             && Linear.matrixCoresPay() && Linear.tilePreferred();
     }
@@ -4732,7 +4816,7 @@ public final class Linear extends InfModule {
                 return true;
             }
         }
-        if (!this.tcAdmits()) { return false; }
+        if (!this.tcAdmitsShape()) { return false; }
         int64 padRows = ((int64) rows + 127L) / 128L * 128L;
         boolean q4 = this.packedTy == Quant.GG_Q4_K && Linear.avQ4Tc
             && TcTile.fits(padRows, (int64) this.outDim, (int64) this.inDim);
@@ -4768,6 +4852,7 @@ public final class Linear extends InfModule {
             TcTile.prewarmQ6(this.payloadDev, Linear.btXp, padRows,
                 (int64) this.outDim, (int64) this.inDim);
         }
+        this.timeTileOverCoop(padRows);
         return true;
     }
 
@@ -4931,6 +5016,64 @@ public final class Linear extends InfModule {
         }
         this.runDeqWiden();
         return;
+    }
+
+    /** Whether the int8 deq GEMM serves this weight's batch at `mw8Rows` (a multiple of 128): Q5_K, Q2_K, Q3_K and
+     *  the symmetric formats, which share one GEMM; asks the widen budget last. */
+    public boolean deqRouteAt(int64 mw8Rows) {
+        Linear.ensureKernelAvail();
+        if (!Linear.deqFor(this.packedTy) || !Linear.wmmaOn) { return false; }
+        if (!WmmaKernel.fitsMw8(mw8Rows, (int64) this.outDim)) { return false; }
+        int32 t = this.packedTy;
+        boolean av = false;
+        if (t == Quant.GG_Q5_K) { av = Linear.avQ5Mw8; }
+        else if (t == Quant.GG_Q2_K) { av = Linear.avQ2Mw8; }
+        else if (t == Quant.GG_Q3_K) { av = Linear.avQ3Mw8; }
+        else if (this.symPacked()) { av = Linear.avQ80Mw8 && WmmaKernel.fitsMw8ColsSym((int64) this.inDim); }
+        return av && this.deqAdmitted();
+    }
+
+    /** The int8 deq GEMM {@link #deqRouteAt} admits, over `mw8Rows` rows of the staged int8 batch into the batch
+     *  output; the widened copy and the output must be in place. Announces its route when `say`. */
+    void deqLaunchNoSync(int64 mw8Rows, boolean say) {
+        int64 o = (int64) this.outDim;
+        int64 i = (int64) this.inDim;
+        boolean part = Linear.part32On;
+        if (this.packedTy == Quant.GG_Q5_K) {
+            if (say) { this.sayRoute(2097152L, part ? "q5_k deqMw8Part" : "q5_k deqMw8"); }
+            if (part) { WmmaKernel.q5kWmmaDeqMw8PartLaunch(this.yBatch, this.payloadDev, this.deqDev, Linear.btXp, mw8Rows, o, i); }
+            else { WmmaKernel.q5kWmmaDeqMw8Launch(this.yBatch, this.payloadDev, this.deqDev, Linear.btXp, mw8Rows, o, i); }
+        } else if (this.packedTy == Quant.GG_Q2_K) {
+            if (say) { this.sayRoute(8388608L, part ? "q2_k deqMw8Part" : "q2_k deqMw8"); }
+            if (part) { WmmaKernel.q2kWmmaDeqMw8PartLaunch(this.yBatch, this.payloadDev, this.deqDev, Linear.btXp, mw8Rows, o, i); }
+            else { WmmaKernel.q2kWmmaDeqMw8Launch(this.yBatch, this.payloadDev, this.deqDev, Linear.btXp, mw8Rows, o, i); }
+        } else if (this.packedTy == Quant.GG_Q3_K) {
+            if (say) { this.sayRoute(16777216L, part ? "q3_k deqMw8Part" : "q3_k deqMw8"); }
+            if (part) { WmmaKernel.q3kWmmaDeqMw8PartLaunch(this.yBatch, this.payloadDev, this.deqDev, Linear.btXp, mw8Rows, o, i); }
+            else { WmmaKernel.q3kWmmaDeqMw8Launch(this.yBatch, this.payloadDev, this.deqDev, Linear.btXp, mw8Rows, o, i); }
+        } else {
+            int32 symBit = 4194304;
+            String symNm = "q8_0";
+            if (this.packedTy == Quant.GG_Q5_0) { symBit = 8192; symNm = "q5_0"; }
+            if (this.packedTy == Quant.GG_Q4_0) { symBit = 16384; symNm = "q4_0"; }
+            int64 symCols = this.deqCols();
+            if (say) { this.sayRoute(symBit, symNm + (part ? " deqMw8Part" : " deqMw8")); }
+            if (part) { WmmaKernel.symWmmaDeqMw8PartLaunch(this.yBatch, this.scaleDev, this.deqDev, Linear.btXp, mw8Rows, o, symCols, 2L); }
+            else { WmmaKernel.symWmmaDeqMw8Launch(this.yBatch, this.scaleDev, this.deqDev, Linear.btXp, mw8Rows, o, symCols, 2L); }
+        }
+    }
+
+    /** True while this weight holds its widened int8 copy. */
+    public boolean deqHeld() { return this.deqDev != null; }
+
+    /** Releases the widened copy {@link #ensureDeq} made and returns its bytes to the widen budget. */
+    void dropDeq() {
+        if (this.deqDev == null) { return; }
+        int64 n = this.widenBytes();
+        this.devWBytes = this.devWBytes - n;
+        this.deqDev = null;
+        this.scaleDev = null;
+        WidenBudget.credit(n);
     }
 
     /** What {@link #ensureDeq} will allocate: the widened int8 copy at
