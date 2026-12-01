@@ -1312,6 +1312,51 @@ public class LinearKernelRouteTest {
         return;
     }
 
+    /** {@link #checkBatched} with the batch staged from a device buffer, as a prefill stages it: the int8 stage is
+     *  packed only when a consumer asks, and holds a different activation's pack until then. */
+    static void checkBatchedFromDevice(Linear lin, int32 rows, float64 tol, String what) {
+        int64 ci = (int64) LinearKernelRouteTest.CI;
+        int64 co = (int64) LinearKernelRouteTest.CO;
+        int64 n = (int64) rows * ci;
+        Tensor<float32> x #= LinearKernelRouteTest.ramp(n, 0L);
+        Tensor<float32> other #= LinearKernelRouteTest.ramp(n, 0L);
+        float32[] xh #= heap float32[n];
+        int64 j = 0;
+        while (j < n) {
+            xh[j] = x.flatGet(j);
+            other.flatSet(j, 0.0f - x.flatGet(j) * 2.0f);
+            j = j + 1;
+        }
+        Tensor<float32> want #= LinearKernelRouteTest.ramp(0L, (int64) rows * co);
+        Tensor<float32> got #= LinearKernelRouteTest.ramp(0L, (int64) rows * co);
+        QuantKernel.setRoutingEnabled(false);
+        int64 r = 0;
+        while (r < (int64) rows) {
+            lin.matvecInto(x, r * ci, want, r * co);
+            r = r + 1;
+        }
+        QuantKernel.setRoutingEnabled(true);
+        int64[] vc #= ValueCheck.mark();
+        Linear.stageBatch(other, 0L, rows, (int32) ci, Linear.nextStageTag());
+        KernelBuffer<float32> xd #= heap KernelBuffer<float32>((uint64) n);
+        xd.upload(xh);
+        Linear.stageBatchFromDevice(xd, rows, (int32) ci, Linear.nextStageTag());
+        lin.matmulInto(rows, got, 0L);
+        int64 i = 0;
+        while (i < (int64) rows * co) {
+            float32 g = got.flatGet(i);
+            float32 w = want.flatGet(i);
+            float32 d = g - w;
+            if (d < 0.0f) { d = 0.0f - d; }
+            float32 m = w < 0.0f ? 0.0f - w : w;
+            if ((float64) d > (float64) m * tol + 0.01) {
+                Assert.fail(what + " at " + i + ": batched " + g + " vs serial " + w);
+            }
+            i = i + 1;
+        }
+        ValueCheck.credit(vc);
+    }
+
     static boolean coopHereOrSay() {
         if (!CoopQuantGemmTest.coopHere()) {
             DeviceSkip.noKernel("q4kF16CoopX3Kernel", Device.activeBackend());
@@ -1394,6 +1439,41 @@ public class LinearKernelRouteTest {
                 + cap.namesOf("batch-route"));
         }
         return;
+    }
+
+    /** gpu-kernel-parity 17.1.1 — with the Vulkan tile gate open and the probes pinned to the tile, a lone Q6_K or
+     *  Q4_K projection batches on its tile and matches serial: the tile packs the int8 stage the coop route skips. */
+    @Test
+    public void anOpenedTileRouteMatchesSerialOnALoneQ6kOrQ4kWeight() {
+        if (!LinearKernelRouteTest.coopHereOrSay()) { return; }
+        Linear.setVulkanTileRoutes(true);
+        Linear.setMatrixCoresPay(1);
+        Linear.setTileBeatsDeq(1);
+        Linear.setDeqAuto(false);
+        Linear.setDeqPrefill(false);
+        try {
+            LinearKernelRouteTest.openedTileCase(Quant.GG_Q6_K, "q6_k.bin", "q6 tcTile", Linear.q6TileUsable());
+            LinearKernelRouteTest.openedTileCase(Quant.GG_Q4_K, "q4_k.bin", "q4 tcTile", Linear.q4TileUsable());
+        } finally {
+            Linear.setVulkanTileRoutes(false);
+            Linear.setMatrixCoresPay(0);
+            Linear.setTileBeatsDeq(0);
+        }
+    }
+
+    static void openedTileCase(int32 ty, String fixture, String route, boolean usable) {
+        Linear lin #= LinearKernelRouteTest.tiled(ty, fixture);
+        Linear.resetRouteSaid();
+        PrefillTap cap = heap PrefillTap();
+        Diag.register(cap);
+        LinearKernelRouteTest.checkBatchedFromDevice(lin, 128, 0.01, fixture);
+        Diag.register(null);
+        int64 o = (int64) lin.outFeatures();
+        int64 i = (int64) lin.inFeatures();
+        boolean fits = ty == Quant.GG_Q6_K ? TcTile.fits6(128L, o, i) : TcTile.fits(128L, o, i);
+        if (usable && fits && !cap.saw("batch-route", route)) {
+            Assert.fail(fixture + ": expected " + route + ", saw " + cap.namesOf("batch-route"));
+        }
     }
 
     /** cajeta-llm 15.2.15.3.4 — as {@link #q5kBatchesOnItsTile} for Q3_K:
