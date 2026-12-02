@@ -3087,13 +3087,51 @@ public final class Linear extends InfModule {
         return this.tileVsCoop[c] == 1;
     }
 
-    /** Whether this weight's batched GEMM at `rows` reads only the int8 pack, so a batch staged packed with no f32
-     *  source written may feed it. */
+    /** Whether this weight's batched GEMM at `rows` reads only the int8 pack, so a batch staged as its pack alone may
+     *  feed it: no where {@link #matmulBatchKeep} would reach the coop arm or the cpu F16 GEMM. */
     public boolean takesPackedBatch(int32 rows) {
-        if (!Linear.coopRivalsTiles() || !Linear.coopOn) { return true; }
+        if (this.cpuF16) { return false; }
         int64 r = ((int64) rows + 127L) / 128L * 128L;
-        if (this.tcAdmits(r) && this.tileServes(r, (int64) this.outDim)) { return true; }
+        if (!Linear.coopOn || this.x8Resident || this.kTileTakes(r) || !this.coopFormatHere()) { return true; }
+        if (this.entryServes() && !this.entryYields(true)) { return true; }
+        if ((this.packedTy == Quant.GG_Q4_K || this.packedTy == Quant.GG_Q6_K) && this.tcShapeAt(r)
+                && this.tileServes(r, (int64) this.outDim)) {
+            return true;
+        }
         return this.deqRouteAt(r);
+    }
+
+    /** Whether the Q5_K, Q3_K, Q8_0 or Q2_K tile takes this weight's batch at the padded `rows`, ahead of coop. */
+    boolean kTileTakes(int64 rows) {
+        boolean q5 = this.q5TileRoute();
+        boolean q3 = this.q3TileRoute();
+        boolean q8 = this.q8TileRoute();
+        boolean q2 = this.q2TileRoute();
+        if (!q5 && !q3 && !q8 && !q2) { return false; }
+        if (!this.tileOverCoop(rows) || !Linear.matrixCoresPay() || !Linear.tilePreferred()) { return false; }
+        int64 o = (int64) this.outDim;
+        int64 i = (int64) this.inDim;
+        if (q5) { return TcTile.fits5(rows, o, i); }
+        if (q3) { return TcTile.fits3(rows, o, i); }
+        if (q8) { return TcTile.fits8(rows, o, i); }
+        return TcTile.fits2(rows, o, i);
+    }
+
+    /** The coop GEMM's backend, format and shape test, before the tiles and the stage are asked. */
+    boolean coopFormatHere() {
+        return (Linear.backendIsVulkan() || this.coopRoutedHere()
+                || (this.packedTy == Quant.GG_Q5_K && Linear.avQ5Tc)
+                || (this.packedTy == Quant.GG_Q3_K && Linear.avQ3Tc)
+                || (this.packedTy == Quant.GG_Q8_0 && Linear.avQ8Tc)
+                || (this.packedTy == Quant.GG_Q2_K && Linear.avQ2Tc))
+            && QuantKernel.coopColsOk(this.packedTy, (int64) this.inDim)
+            && (int64) this.outDim % 128L == 0L;
+    }
+
+    /** Whether the Q4_K and Q6_K tiles may take this weight's batch at the padded `rows`, before format and fit. */
+    boolean tcShapeAt(int64 rows) {
+        return Linear.wmmaOn && Linear.tcOn && this.tileOverCoop(rows) && !this.slotMode && this.winStage == null
+            && Linear.matrixCoresPay() && Linear.tilePreferred();
     }
 
     /** Drops this shape's stored tile-or-coop answers at every row class and the ones held here. */
@@ -3933,28 +3971,12 @@ public final class Linear extends InfModule {
         // f16 and never packs the int8 stage the tile reads (15.2.15.3.4).
         // Where the tile does not pay or fit, Q5_K keeps its coop route.
         int64 q5Rows = ((int64) rows + 127L) / 128L * 128L;
-        boolean q5Tile = this.q5TileRoute() && this.tileOverCoop(q5Rows) && Linear.matrixCoresPay()
-            && Linear.tilePreferred()
-            && TcTile.fits5(q5Rows, (int64) this.outDim, (int64) this.inDim);
-        // Q3_K's tile is decided here for the same reason (15.2.15.3.4).
-        boolean q3Tile = this.q3TileRoute() && this.tileOverCoop(q5Rows) && Linear.matrixCoresPay()
-            && Linear.tilePreferred()
-            && TcTile.fits3(q5Rows, (int64) this.outDim, (int64) this.inDim);
-        boolean q8Tile = this.q8TileRoute() && this.tileOverCoop(q5Rows) && Linear.matrixCoresPay()
-            && Linear.tilePreferred()
-            && TcTile.fits8(q5Rows, (int64) this.outDim, (int64) this.inDim);
-        boolean q2Tile = this.q2TileRoute() && this.tileOverCoop(q5Rows) && Linear.matrixCoresPay()
-            && Linear.tilePreferred()
-            && TcTile.fits2(q5Rows, (int64) this.outDim, (int64) this.inDim);
-        boolean coopHere = Linear.coopOn && !q5Tile && !q3Tile && !q8Tile && !q2Tile
-            && (Linear.backendIsVulkan() || this.coopRoutedHere()
-                || (this.packedTy == Quant.GG_Q5_K && Linear.avQ5Tc)
-                || (this.packedTy == Quant.GG_Q3_K && Linear.avQ3Tc)
-                || (this.packedTy == Quant.GG_Q8_0 && Linear.avQ8Tc)
-                || (this.packedTy == Quant.GG_Q2_K && Linear.avQ2Tc))
-            && Linear.btXhSrc != null
-            && QuantKernel.coopColsOk(this.packedTy, (int64) this.inDim)
-            && (int64) this.outDim % 128L == 0L;
+        boolean kTile = this.kTileTakes(q5Rows);
+        boolean q5Tile = kTile && this.packedTy == Quant.GG_Q5_K;
+        boolean q3Tile = kTile && this.packedTy == Quant.GG_Q3_K;
+        boolean q8Tile = kTile && this.packedTy == Quant.GG_Q8_0;
+        boolean q2Tile = kTile && this.packedTy == Quant.GG_Q2_K;
+        boolean coopHere = Linear.coopOn && !kTile && Linear.btXhSrc != null && this.coopFormatHere();
         boolean f16Cpu = this.cpuF16;
         if (f16Cpu && Linear.btXhSrc == null) {
             throw heap LlmException("matmulBatchKeep: a cpu F16 weight needs the batch staged as f32 on the device");
@@ -4032,10 +4054,7 @@ public final class Linear extends InfModule {
         // lowers): on cpu the tile is the software tile and the probe
         // answers no, which is what keeps the cpu prefill on its routes
         // without naming the backend.
-        boolean tcShape = Linear.wmmaOn && Linear.tcOn
-            && this.tileOverCoop(mw8RowsTc)
-            && !this.slotMode && this.winStage == null
-            && Linear.matrixCoresPay() && Linear.tilePreferred();
+        boolean tcShape = this.tcShapeAt(mw8RowsTc);
         boolean useTc = tcShape && Linear.avQ4Tc
             && this.packedTy == Quant.GG_Q4_K
             && TcTile.fits(mw8RowsTc, (int64) this.outDim, (int64) this.inDim);
@@ -4417,6 +4436,16 @@ public final class Linear extends InfModule {
         return;
     }
     public static KernelBuffer<int8> batchPack() { return Linear.btXp; }
+
+    /** {@link #stageBatchPacked} for a pack with no f32 source behind it (the fused GLU and pack), so no route that
+     *  reads the source can take it. */
+    public static void stageBatchPackOnly(int32 rows, int32 n, int64 tag) {
+        Linear.stageBatchPacked(null, rows, n, tag, false);
+        return;
+    }
+
+    /** Whether the batch stage holds an f32 source a coop or F16 route may read. */
+    public static boolean batchHasSource() { return Linear.btXhSrc != null; }
 
     /** As {@link #stageBatchFromDevice}, for a batch whose q8_K pack a
      *  fused launch has ALREADY written into {@link #batchPackFor}'s
