@@ -2285,15 +2285,15 @@ public final class Linear extends InfModule {
     }
 
     /** Whether this Q5_K weight's batched route is its tensor-core tile
-     *  (15.2.15.3.4) rather than the coop GEMM: the shape is asked at the
-     *  launch, this is the format, the device and the measured preference.
+     *  (15.2.15.3.4) rather than the coop GEMM: the shape and the row class's
+     *  tile-or-coop answer are asked at the launch, this is the format and the device.
      *  It is asked BEFORE the stage: the coop route stages f16 and never
      *  packs the int8 stage the tile reads — the first Q5 tile run read an
      *  unfilled stage and agreed with llama.cpp on 0 of 64 greedy tokens
      *  (2026-10-24 15:59). */
     boolean q5TileRoute() {
         return this.packedTy == Quant.GG_Q5_K && Linear.avQ5Tc
-            && Linear.wmmaOn && Linear.tcOn && this.tileOverCoop()
+            && Linear.wmmaOn && Linear.tcOn
             && !this.slotMode && this.winStage == null;
     }
 
@@ -2306,21 +2306,21 @@ public final class Linear extends InfModule {
      *  stage would be f16 only. */
     boolean q3TileRoute() {
         return this.packedTy == Quant.GG_Q3_K && Linear.avQ3Tc
-            && Linear.wmmaOn && Linear.tcOn && this.tileOverCoop()
+            && Linear.wmmaOn && Linear.tcOn
             && !this.slotMode && this.winStage == null;
     }
 
     /** {@link #q5TileRoute} for Q2_K (15.2.15.3.4), a coop-routed format too. */
     boolean q2TileRoute() {
         return this.packedTy == Quant.GG_Q2_K && Linear.avQ2Tc
-            && Linear.wmmaOn && Linear.tcOn && this.tileOverCoop()
+            && Linear.wmmaOn && Linear.tcOn
             && !this.slotMode && this.winStage == null;
     }
 
     /** {@link #q5TileRoute} for Q8_0 (15.2.15.3.4), a coop-routed format too. */
     boolean q8TileRoute() {
         return this.packedTy == Quant.GG_Q8_0 && Linear.avQ8Tc
-            && Linear.wmmaOn && Linear.tcOn && this.tileOverCoop()
+            && Linear.wmmaOn && Linear.tcOn
             && !this.slotMode && this.winStage == null;
     }
     // f16 twin of the staged batch activations, converted LAZILY on the
@@ -3035,26 +3035,56 @@ public final class Linear extends InfModule {
      *  Vulkan, whose native batch GEMMs stay held (useWmma, useWmma6). The vktile arm opens the tiles. */
     public static boolean coopRivalsTiles() { return Linear.backendIsVulkan() && !Linear.vkTileOpen; }
 
-    /** 0 until answered, 1 where the tile takes this weight's batched GEMM, 2 where its rival (deq or coop) does. */
-    int32 tileVsCoop = 0;
+    /** Per 128-row class: 0 unasked, 1 where the tile takes this weight's batched GEMM, 2 where its rival (deq or
+     *  coop) does, 3 asked of the store and unanswered (the rival). */
+    int32[] tileVsCoop = null;
 
-    /** Pins {@link #tileOverCoop} (1 tile, 2 coop, 0 to ask the store and the timing again); tests. */
-    public void pinTileOverCoop(int32 v) { this.tileVsCoop = v; }
+    /** The 128-row class `rows` falls in; the last class holds every larger batch. */
+    static int32 tileClassOf(int64 rows) {
+        int64 c = (rows + 127L) / 128L - 1L;
+        if (c < 0L) { c = 0L; }
+        if (c > 31L) { c = 31L; }
+        return (int32) c;
+    }
 
-    /** The answer {@link #tileOverCoop} holds: 0 unanswered, 1 tile, 2 coop. */
-    public int32 tileOverCoopState() { return this.tileVsCoop; }
+    void ensureTileAnswers() {
+        if (this.tileVsCoop == null) { this.tileVsCoop #= heap int32[32]; }
+    }
 
-    /** Whether the tile takes this weight's batched GEMM: always where coop does not rival it, never where it does
-     *  and is switched off, else the shape's remembered or timed answer, coop until {@link #timeTileOverCoop} answers. */
-    public boolean tileOverCoop() {
+    /** Pins {@link #tileOverCoop} at every row class (1 tile, 2 coop, 0 to ask the store and the timing again); tests. */
+    public void pinTileOverCoop(int32 v) {
+        this.ensureTileAnswers();
+        int32 c = 0;
+        while (c < 32) { this.tileVsCoop[c] = v; c = c + 1; }
+    }
+
+    /** Pins {@link #tileOverCoop} at the row class of `rows`; tests. */
+    public void pinTileOverCoopAt(int64 rows, int32 v) {
+        this.ensureTileAnswers();
+        this.tileVsCoop[Linear.tileClassOf(rows)] = v;
+    }
+
+    /** The answer {@link #tileOverCoop} holds at the row class of `rows`: 0 unanswered, 1 tile, 2 coop. */
+    public int32 tileOverCoopState(int64 rows) {
+        this.ensureTileAnswers();
+        int32 v = this.tileVsCoop[Linear.tileClassOf(rows)];
+        return v == 3 ? 0 : v;
+    }
+
+    /** Whether the tile takes this weight's batched GEMM at `rows`: always where coop does not rival it, never where
+     *  it does and is switched off, else the row class's remembered or timed answer, the rival until timed. */
+    public boolean tileOverCoop(int64 rows) {
         if (!Linear.coopRivalsTiles()) { return true; }
         if (!Linear.coopOn) { return false; }
-        if (this.tileVsCoop == 0) {
-            String knob #= this.tileCoopKnob();
+        this.ensureTileAnswers();
+        int32 c = Linear.tileClassOf(rows);
+        if (this.tileVsCoop[c] == 0) {
+            String knob #= this.tileCoopKnob(c);
             String bid #= this.tileCoopBuildId();
-            this.tileVsCoop = Linear.recalled(knob, bid);
+            int32 v = Linear.recalled(knob, bid);
+            this.tileVsCoop[c] = v == 0 ? 3 : v;
         }
-        return this.tileVsCoop == 1;
+        return this.tileVsCoop[c] == 1;
     }
 
     /** Whether this weight's batched GEMM at `rows` reads only the int8 pack, so a batch staged packed with no f32
@@ -3062,23 +3092,25 @@ public final class Linear extends InfModule {
     public boolean takesPackedBatch(int32 rows) {
         if (!Linear.coopRivalsTiles() || !Linear.coopOn) { return true; }
         int64 r = ((int64) rows + 127L) / 128L * 128L;
-        if (this.tcAdmits() && this.tileServes(r, (int64) this.outDim)) { return true; }
+        if (this.tcAdmits(r) && this.tileServes(r, (int64) this.outDim)) { return true; }
         return this.deqRouteAt(r);
     }
 
-    /** Drops this shape's stored tile-or-coop answer and the one held here. */
+    /** Drops this shape's stored tile-or-coop answers at every row class and the ones held here. */
     public void forgetTileOverCoop() {
-        if (Linear.tuneDir.byteLength() > 0) {
-            String knob #= this.tileCoopKnob();
+        int32 c = 0;
+        while (c < 32 && Linear.tuneDir.byteLength() > 0) {
+            String knob #= this.tileCoopKnob(c);
             Autotune.invalidate(Linear.tuneDir, knob);
+            c = c + 1;
         }
-        this.tileVsCoop = 0;
+        this.pinTileOverCoop(0);
     }
 
-    /** True where the tune store on disk holds this shape's answer for the current kernels. */
-    public boolean tileOverCoopStored() {
+    /** True where the tune store on disk holds this shape's answer at the row class of `rows` for the current kernels. */
+    public boolean tileOverCoopStored(int64 rows) {
         if (Linear.tuneDir.byteLength() == 0) { return false; }
-        String knob #= this.tileCoopKnob();
+        String knob #= this.tileCoopKnob(Linear.tileClassOf(rows));
         String bid #= this.tileCoopBuildId();
         String slot #= Autotune.slotOf(knob, bid);
         String key #= Autotune.deviceKey();
@@ -3086,8 +3118,8 @@ public final class Linear extends InfModule {
         return f.exists();
     }
 
-    #String tileCoopKnob() {
-        String k #= "tileOverCoop-" + this.packedTy + "-" + this.outDim + "x" + this.inDim;
+    #String tileCoopKnob(int32 c) {
+        String k #= "tileOverCoop-" + this.packedTy + "-" + this.outDim + "x" + this.inDim + "-r" + ((c + 1) * 128);
         return #k;
     }
 
@@ -3129,18 +3161,21 @@ public final class Linear extends InfModule {
         return false;
     }
 
-    /** Answers {@link #tileOverCoop} by timing the tile against its rival (deq where it serves, else coop) over a
-     *  synthetic `rows`-row batch, remembered in the tune store; the rival when untimed. Clears the stage after. */
+    /** Answers {@link #tileOverCoop} at the row class of `rows` by timing the tile against its rival (deq where it
+     *  serves, else coop) over a synthetic `rows`-row batch, remembered in the tune store; the rival when untimed.
+     *  Clears the stage after. */
     public void timeTileOverCoop(int64 rows) {
         if (!Linear.coopRivalsTiles() || !Linear.coopOn) { return; }
-        this.tileOverCoop();
-        if (this.tileVsCoop != 0) { return; }
+        this.ensureTileAnswers();
+        this.tileOverCoop(rows);
+        int32 c = Linear.tileClassOf(rows);
+        if (this.tileVsCoop[c] == 1 || this.tileVsCoop[c] == 2) { return; }
         Linear.ensureKernelAvail();
         if (!this.tileFitsAt(rows)) { return; }
         boolean deq = this.deqRouteAt(rows);
         boolean coopFits = QuantKernel.coopColsOk(this.packedTy, (int64) this.inDim) && (int64) this.outDim % 128L == 0L;
         if (TuneMode.skipTiming(Linear.tuneDir) || (!deq && !coopFits)) {
-            this.tileVsCoop = 2;
+            this.tileVsCoop[c] = 2;
             return;
         }
         boolean widened = deq && this.deqDev == null;
@@ -3177,16 +3212,24 @@ public final class Linear extends InfModule {
             round = round + 1;
         }
         Linear.clearBatchStage();
-        this.tileVsCoop = (tBest >= 0L && tBest < cBest) ? 1 : 2;
-        if (this.tileVsCoop == 1 && widened) { this.dropDeq(); }
+        int32 v = Linear.rivalWins(tBest, cBest, deq) ? 2 : 1;
+        this.tileVsCoop[c] = v;
+        if (v == 1 && widened) { this.dropDeq(); }
         String rival #= deq ? "deq" : "coop";
-        Diag.emit("tile-over-coop", 0 - 1, this.tileVsCoop == 1 ? "tile" : rival, tBest, cBest,
+        Diag.emit("tile-over-coop", 0 - 1, v == 1 ? "tile" : rival, tBest, cBest,
             (int64) this.packedTy, (int64) this.outDim, (int64) this.inDim, rows);
         if (Linear.tuneDir.byteLength() > 0) {
-            String knob #= this.tileCoopKnob();
+            String knob #= this.tileCoopKnob(c);
             String bid #= this.tileCoopBuildId();
-            Autotune.rememberFor(Linear.tuneDir, knob, this.tileVsCoop, bid);
+            Autotune.rememberFor(Linear.tuneDir, knob, v, bid);
         }
+    }
+
+    /** Whether the rival's best time `rivalNs` takes a row class from the tile's `tileNs`: by more than 10% where the
+     *  rival `widens` its weight copy (deq), by any margin where it reads the weight as is; the rival when untimed. */
+    public static boolean rivalWins(int64 tileNs, int64 rivalNs, boolean widens) {
+        if (tileNs < 0L) { return true; }
+        return widens ? rivalNs * 10L < tileNs * 9L : rivalNs < tileNs;
     }
 
     /** Forgets the batch stage, so the next consumer stages afresh and nothing keeps the source. */
@@ -3284,8 +3327,8 @@ public final class Linear extends InfModule {
         if (this.isBatchRouted()) { return null; }
         // A Q5_K weight the tensor-core tile serves is batch-routed by it
         // (15.2.15.3.4); the coop classification below says no for it.
-        if (this.q5TileRoute() || this.q3TileRoute() || this.q8TileRoute()
-                || this.q2TileRoute()) { return null; }
+        if ((this.q5TileRoute() || this.q3TileRoute() || this.q8TileRoute()
+                || this.q2TileRoute()) && this.tileOverCoop(rows)) { return null; }
         if (Linear.backendIsVulkan()) {
             return "vulkan: coop tile does not divide cols/outDim and no batch kernel";
         }
@@ -3890,17 +3933,17 @@ public final class Linear extends InfModule {
         // f16 and never packs the int8 stage the tile reads (15.2.15.3.4).
         // Where the tile does not pay or fit, Q5_K keeps its coop route.
         int64 q5Rows = ((int64) rows + 127L) / 128L * 128L;
-        boolean q5Tile = this.q5TileRoute() && Linear.matrixCoresPay()
+        boolean q5Tile = this.q5TileRoute() && this.tileOverCoop(q5Rows) && Linear.matrixCoresPay()
             && Linear.tilePreferred()
             && TcTile.fits5(q5Rows, (int64) this.outDim, (int64) this.inDim);
         // Q3_K's tile is decided here for the same reason (15.2.15.3.4).
-        boolean q3Tile = this.q3TileRoute() && Linear.matrixCoresPay()
+        boolean q3Tile = this.q3TileRoute() && this.tileOverCoop(q5Rows) && Linear.matrixCoresPay()
             && Linear.tilePreferred()
             && TcTile.fits3(q5Rows, (int64) this.outDim, (int64) this.inDim);
-        boolean q8Tile = this.q8TileRoute() && Linear.matrixCoresPay()
+        boolean q8Tile = this.q8TileRoute() && this.tileOverCoop(q5Rows) && Linear.matrixCoresPay()
             && Linear.tilePreferred()
             && TcTile.fits8(q5Rows, (int64) this.outDim, (int64) this.inDim);
-        boolean q2Tile = this.q2TileRoute() && Linear.matrixCoresPay()
+        boolean q2Tile = this.q2TileRoute() && this.tileOverCoop(q5Rows) && Linear.matrixCoresPay()
             && Linear.tilePreferred()
             && TcTile.fits2(q5Rows, (int64) this.outDim, (int64) this.inDim);
         boolean coopHere = Linear.coopOn && !q5Tile && !q3Tile && !q8Tile && !q2Tile
@@ -3990,7 +4033,7 @@ public final class Linear extends InfModule {
         // answers no, which is what keeps the cpu prefill on its routes
         // without naming the backend.
         boolean tcShape = Linear.wmmaOn && Linear.tcOn
-            && this.tileOverCoop()
+            && this.tileOverCoop(mw8RowsTc)
             && !this.slotMode && this.winStage == null
             && Linear.matrixCoresPay() && Linear.tilePreferred();
         boolean useTc = tcShape && Linear.avQ4Tc
@@ -4638,10 +4681,10 @@ public final class Linear extends InfModule {
     }
 
     /** Whether the tensor-core tile may take a batched launch of this
-     *  projection (1.8.3): the switch, the kernel, the measured probe,
-     *  and neither a slot nor an expert window. The shape is asked
-     *  separately. */
-    boolean tcAdmits() { return this.tcAdmitsShape() && this.tileOverCoop(); }
+     *  projection (1.8.3) at `rows`: the switch, the kernel, the measured
+     *  probe, the row class's tile-or-coop answer, and neither a slot nor
+     *  an expert window. The shape is asked separately. */
+    boolean tcAdmits(int64 rows) { return this.tcAdmitsShape() && this.tileOverCoop(rows); }
 
     /** {@link #tcAdmits} before the tile-or-coop answer: what the prewarm and the timing ask. */
     boolean tcAdmitsShape() {
@@ -4661,8 +4704,8 @@ public final class Linear extends InfModule {
         // layout reads as one taller tensor (15.2.15.3.7).
         if (this.packedTy != b.packedTy) { return false; }
         if (this.inDim != b.inDim) { return false; }
-        if (!this.tcAdmits() || !b.tcAdmits()) { return false; }
         int64 padRows = ((int64) rows + 127L) / 128L * 128L;
+        if (!this.tcAdmits(padRows) || !b.tcAdmits(padRows)) { return false; }
         int64 fusedOut = (int64) this.outDim + (int64) b.outDim;
         return this.tileServes(padRows, fusedOut);
     }
@@ -4905,7 +4948,7 @@ public final class Linear extends InfModule {
         if (QuantKernel.skipMatvecForMeasurement()) { return false; }
         if (this.hasEpilogue()) { return false; }
         if ((int64) rows % 128L != 0L) { return false; }
-        if (!this.tcAdmits()) { return false; }
+        if (!this.tcAdmits((int64) rows)) { return false; }
         if (!this.tileServes((int64) rows, (int64) this.outDim)) { return false; }
         this.ensureDevice();
         Linear.ensureBtXp(false);
