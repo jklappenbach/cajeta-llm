@@ -18,17 +18,20 @@ public class Q4EntryTest {
 
     public Q4EntryTest() { return; }
 
-    /** The fixture's Q4_K projection on `rows` ramp rows, through the entry when `entry`; the entry run must say its route. The weight may take the interleave, pinned to 8 rows, the entry's packing where it packs rows. */
-    static #float32[] project(boolean entry, int32 rows) {
+    /** The fixture's Q4_K projection on `rows` ramp rows of width `ci`, through the entry when `entry`; the entry run must say its route. The weight may take the interleave, pinned to 8 rows, the entry's packing where it packs rows. */
+    static #float32[] project(boolean entry, int32 rows, int32 ci) { return #Q4EntryTest.projectTo(entry, rows, ci, LinearKernelRouteTest.CO); }
+
+    /** {@link #project} into `co` output columns. */
+    static #float32[] projectTo(boolean entry, int32 rows, int32 ci, int32 co) {
         Linear.setCpuXWidth(8);
-        Linear lin #= LinearKernelRouteTest.tiled(Quant.GG_Q4_K, "q4_k.bin");
+        Linear lin #= LinearKernelRouteTest.tiledAt(Quant.GG_Q4_K, "q4_k.bin", ci, co);
         lin.allowInterleave();
-        Tensor<float32> x #= LinearKernelRouteTest.ramp((int64) rows * (int64) LinearKernelRouteTest.CI, 0L);
-        Tensor<float32> y #= LinearKernelRouteTest.ramp(0L, (int64) rows * (int64) LinearKernelRouteTest.CO);
+        Tensor<float32> x #= LinearKernelRouteTest.ramp((int64) rows * (int64) ci, 0L);
+        Tensor<float32> y #= LinearKernelRouteTest.ramp(0L, (int64) rows * (int64) co);
         QuantKernel.setRoutingEnabled(true);
         Linear.setQ4Entry(entry);
         Linear.setEntryAll(entry);
-        Linear.stageBatch(x, 0L, rows, LinearKernelRouteTest.CI, Linear.nextStageTag());
+        Linear.stageBatch(x, 0L, rows, ci, Linear.nextStageTag());
         Linear.resetRouteSaid();
         PrefillTap tap = heap PrefillTap();
         Diag.register(tap);
@@ -42,7 +45,7 @@ public class Q4EntryTest {
             Assert.fail("the entry did not serve the prefill: " + r + " (entry packs rows " + op.packsRows() + ", width " + Linear.cpuXWidthForBench() + ")");
         }
         if (!entry && r.indexOf("[q4 entry]") >= 0L) { Assert.fail("the entry served with its switch off: " + r); }
-        int64 n = (int64) rows * (int64) LinearKernelRouteTest.CO;
+        int64 n = (int64) rows * (int64) co;
         float32[] out #= heap float32[n];
         int64 i = 0L;
         while (i < n) { out[i] = y.flatGet(i); i = i + 1L; }
@@ -62,12 +65,12 @@ public class Q4EntryTest {
         }
     }
 
-    /** The entry against the engine at `rows`, crediting the entry's kernels; on a GPU once for each tile member built there, pinned. */
-    static void agree(int32 rows) {
-        float32[] a #= Q4EntryTest.project(false, rows);
+    /** The entry against the engine at `rows` of width `ci`, crediting the entry's kernels; on a GPU once for each tile member built there, pinned. */
+    static void agree(int32 rows, int32 ci) {
+        float32[] a #= Q4EntryTest.project(false, rows, ci);
         if (heap BlockGemm<Q4kBlock>().packsRows()) {
             int64[] vc #= ValueCheck.mark();
-            float32[] b #= Q4EntryTest.project(true, rows);
+            float32[] b #= Q4EntryTest.project(true, rows, ci);
             Q4EntryTest.close(a, b, "");
             ValueCheck.credit(vc);
             return;
@@ -80,7 +83,7 @@ public class Q4EntryTest {
                 ShapeChoice.setShapeOverride("blockGemmTile", k);
                 Linear.forgetEntryShapes();
                 int64[] vc #= ValueCheck.mark();
-                float32[] b #= Q4EntryTest.project(true, rows);
+                float32[] b #= Q4EntryTest.project(true, rows, ci);
                 ShapeChoice.clearShapeOverride("blockGemmTile");
                 Q4EntryTest.close(a, b, " (member " + k + ")");
                 ValueCheck.credit(vc);
@@ -95,7 +98,37 @@ public class Q4EntryTest {
     /** FIRES: the entry serves a Q4_K prefill and agrees with the engine's own route, a ragged and a whole-tile batch. */
     @Test
     public void theQ4kPrefillGemmRunsByNameAndAgreesWithTheEngineRoute() {
-        Q4EntryTest.agree(37);
-        Q4EntryTest.agree(128);
+        Q4EntryTest.agree(37, LinearKernelRouteTest.CI);
+        Q4EntryTest.agree(128, LinearKernelRouteTest.CI);
+    }
+
+    /** FIRES: on a GPU a lone 128x128 output tile over sixteen blocks splits K, and the entry with its split fixup matches its own unsplit run (a 5120-wide weight whose first 128 rows are the same) to float summation order. */
+    @Test
+    public void aSplitKEntryGemmMatchesItsUnsplitRun() {
+        if (heap BlockGemm<Q4kBlock>().packsRows()) { DeviceSkip.cannot("the entry packs rows on " + Device.activeBackend() + "; it has no tiles to split"); return; }
+        int64[] vc #= ValueCheck.mark();
+        int64 f0 = Device.kernelLaunchCount("tileSplitFixup");
+        float32[] wide #= Q4EntryTest.projectTo(true, 128, 4096, 5120);
+        int64 f1 = Device.kernelLaunchCount("tileSplitFixup");
+        float32[] split #= Q4EntryTest.projectTo(true, 128, 4096, 128);
+        int64 f2 = Device.kernelLaunchCount("tileSplitFixup");
+        if (f1 > f0) { DeviceSkip.cannot("the 5120-wide run split too on " + Device.activeBackend()); return; }
+        Assert.isTrue(f2 > f1);
+        int64 r = 0L;
+        while (r < 128L) {
+            int64 c = 0L;
+            while (c < 128L) {
+                float32 a = wide[r * 5120L + c];
+                float32 b = split[r * 128L + c];
+                float32 d = a - b;
+                if (d < 0.0f) { d = 0.0f - d; }
+                float32 m = a < 0.0f ? 0.0f - a : a;
+                if (d > 0.0001f * (1.0f + m)) { Assert.fail("row " + r + " col " + c + ": split " + b + " against unsplit " + a); }
+                c = c + 1L;
+            }
+            r = r + 1L;
+        }
+        ValueCheck.credit(vc);
+        Linear.forgetEntryShapes();
     }
 }
