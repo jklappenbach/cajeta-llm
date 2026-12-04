@@ -3193,8 +3193,8 @@ public final class Linear extends InfModule {
     }
 
     /** Answers {@link #tileOverCoop} at the row class of `rows` by timing the tile against its rival (deq where it
-     *  serves, else coop) over a synthetic `rows`-row batch, remembered in the tune store; the rival when untimed.
-     *  Clears the stage after. */
+     *  serves, else coop, else mmq for an off-grid Q4_K or Q6_K weight) over a synthetic `rows`-row batch, remembered
+     *  in the tune store; the rival when untimed. Clears the stage after. */
     public void timeTileOverCoop(int64 rows) {
         if (!Linear.coopRivalsTiles() || !Linear.coopOn) { return; }
         this.ensureTileAnswers();
@@ -3205,7 +3205,8 @@ public final class Linear extends InfModule {
         if (!this.tileFitsAt(rows)) { return; }
         boolean deq = this.deqRouteAt(rows);
         boolean coopFits = QuantKernel.coopColsOk(this.packedTy, (int64) this.inDim) && (int64) this.outDim % 128L == 0L;
-        if (TuneMode.skipTiming(Linear.tuneDir) || (!deq && !coopFits)) {
+        boolean mmq = !deq && !coopFits && this.mmqServes();
+        if (TuneMode.skipTiming(Linear.tuneDir) || (!deq && !coopFits && !mmq)) {
             this.tileVsCoop[c] = 2;
             return;
         }
@@ -3213,11 +3214,11 @@ public final class Linear extends InfModule {
         int64 n = rows * (int64) this.inDim;
         KernelBuffer<float32> src #= heap KernelBuffer<float32>((uint64) n);
         this.ensureDevice();
-        if (deq) { this.ensureDeq(); } else { this.ensureCoopW(); }
+        if (deq) { this.ensureDeq(); } else if (mmq) { this.ensurePackedW(); } else { this.ensureCoopW(); }
         this.ensureBatchOut((int32) rows);
         Linear.stageBatchFromDevice(src, (int32) rows, this.inDim, Linear.nextStageTag());
         Linear.ensureBtXp(this.act32Here());
-        if (!deq) { Linear.ensureBtXh(rows); }
+        if (!deq && !mmq) { Linear.ensureBtXh(rows); }
         KernelStream s = QuantKernel.stream();
         int64 tBest = 0L - 1L;
         int64 cBest = 0L - 1L;
@@ -3230,6 +3231,8 @@ public final class Linear extends InfModule {
             int64 t1 = Clock.nanoTime();
             if (deq) {
                 this.deqLaunchNoSync(rows, false);
+            } else if (mmq) {
+                this.mmqLaunchNoSync(rows);
             } else {
                 QuantKernel.coopBatchLaunchNoSync(this.packedTy, this.yBatch, this.coopW, Linear.btXh, rows,
                     (int64) this.outDim, (int64) this.inDim);
@@ -3246,13 +3249,33 @@ public final class Linear extends InfModule {
         int32 v = Linear.rivalWins(tBest, cBest, deq) ? 2 : 1;
         this.tileVsCoop[c] = v;
         if (v == 1 && widened) { this.dropDeq(); }
-        String rival #= deq ? "deq" : "coop";
+        String rival #= deq ? "deq" : (mmq ? "mmq" : "coop");
         Diag.emit("tile-over-coop", 0 - 1, v == 1 ? "tile" : rival, tBest, cBest,
             (int64) this.packedTy, (int64) this.outDim, (int64) this.inDim, rows);
         if (Linear.tuneDir.byteLength() > 0) {
             String knob #= this.tileCoopKnob(c);
             String bid #= this.tileCoopBuildId();
             Autotune.rememberFor(Linear.tuneDir, knob, v, bid);
+        }
+    }
+
+    /** Whether the Q4_K or Q6_K mmq GEMM can take this weight's batch: a device backend, the file-layout payload, the
+     *  kernel registered. */
+    boolean mmqServes() {
+        if (!Linear.mmqOn || Linear.onCpu() || this.x8Resident) { return false; }
+        if (this.packedTy == Quant.GG_Q4_K) { return KernelCap.usable("q4kQ8MmqKernel"); }
+        if (this.packedTy == Quant.GG_Q6_K) { return KernelCap.usable("q6kQ8MmqKernel"); }
+        return false;
+    }
+
+    /** Launches this weight's mmq GEMM over the staged int8 batch of `rows` rows (word views, no sync). */
+    void mmqLaunchNoSync(int64 rows) {
+        if (this.packedTy == Quant.GG_Q4_K) {
+            QuantKernel.q4kQ8MmqLaunchNoSync(this.yBatch, this.packedW, Linear.btXpW, rows, (int64) this.outDim,
+                (int64) this.inDim);
+        } else {
+            QuantKernel.q6kQ8MmqLaunchNoSync(this.yBatch, this.packedW, Linear.btXpW, rows, (int64) this.outDim,
+                (int64) this.inDim);
         }
     }
 
@@ -4340,23 +4363,11 @@ public final class Linear extends InfModule {
             QuantKernel.coopBatchLaunchNoSync(this.packedTy, this.yBatch,
                 this.coopW, Linear.btXh, padRows, (int64) this.outDim,
                 (int64) this.inDim);
-        } else if (Linear.mmqOn && this.packedTy == Quant.GG_Q4_K
-                && !Linear.onCpu() && !this.x8Resident && KernelCap.usable("q4kQ8MmqKernel")) {
-            // The LDS-tiled dp4a GEMM (q4kQ8MmqKernel): reads dwords only,
-            // so it takes WORD VIEWS of the packed and q8k buffers.
-            this.sayRoute(2048L, "mmq q4");
+        } else if (this.mmqServes()) {
+            this.sayRoute(this.packedTy == Quant.GG_Q4_K ? 2048L : 4096L,
+                this.packedTy == Quant.GG_Q4_K ? "mmq q4" : "mmq q6");
             this.ensurePackedW();
-            QuantKernel.q4kQ8MmqLaunchNoSync(this.yBatch, this.packedW,
-                Linear.btXpW, (int64) rows, (int64) this.outDim,
-                (int64) this.inDim);
-            QuantKernel.stream().sync();
-        } else if (Linear.mmqOn && this.packedTy == Quant.GG_Q6_K
-                && !Linear.onCpu() && !this.x8Resident && KernelCap.usable("q6kQ8MmqKernel")) {
-            this.sayRoute(4096L, "mmq q6");
-            this.ensurePackedW();
-            QuantKernel.q6kQ8MmqLaunchNoSync(this.yBatch, this.packedW,
-                Linear.btXpW, (int64) rows, (int64) this.outDim,
-                (int64) this.inDim);
+            this.mmqLaunchNoSync((int64) rows);
             QuantKernel.stream().sync();
         } else if (this.cpuInt8 && Linear.cpuRowsWant) {
             this.sayRoute(8192L, "cpu int8 rows ty=" + this.packedTy);
