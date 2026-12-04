@@ -8,6 +8,8 @@ import cajeta.lang.Cajeta;
 import cajeta.lang.String;
 import cajeta.lang.System;
 import cajeta.time.Clock;
+import cajeta.xpu.Autotune;
+import dev.cajeta.ml.kernels.tune.TuneMode;
 import cajeta.xpu.Event;
 import cajeta.xpu.KernelBuffer;
 import cajeta.xpu.MemoryKind;
@@ -4192,7 +4194,7 @@ public final class CausalLM extends InfModule {
             Attention a = d.selfAttn;
             this.batchNormPack(n, d.inputLayernorm.deviceWeight(),
                 d.inputLayernorm.eps, d.normForm);
-            if (a.qProj.colsF16Ready() && a.kProj.colsF16Ready() && a.vProj.colsF16Ready()) {
+            if (this.f16Site(a.qProj) && this.f16Site(a.kProj) && this.f16Site(a.vProj)) {
                 QuantKernel.f16SlotPackRowsLaunchNoSync(this.bdXh, this.bdXn, (int64) n, (int64) h,
                     (int64) h, (int64) h);
                 a.qProj.matvecColsF16(this.bdXh, (int64) h, n, this.bdQ, (int64) qd, false);
@@ -4211,7 +4213,7 @@ public final class CausalLM extends InfModule {
                 knw = a.kNorm.deviceWeight();
                 qnEps = a.qNorm.eps;
             }
-            boolean oF16 = bAttn && a.oProj.colsF16Ready();
+            boolean oF16 = bAttn && this.f16Site(a.oProj);
             if (bAttn) {
                 int32 lk = this.kvPool.kindOf(li);
                 KernelBuffer<int32> rt = kTabs[(int64) lk];
@@ -4286,7 +4288,7 @@ public final class CausalLM extends InfModule {
                 li = li + 1;
                 continue;
             }
-            if (d.mlp.gateProj.colsF16Ready() && d.mlp.upProj.colsF16Ready()) {
+            if (this.f16Site(d.mlp.gateProj) && this.f16Site(d.mlp.upProj)) {
                 QuantKernel.f16SlotPackRowsLaunchNoSync(this.bdXh, this.bdXn, (int64) n, (int64) h,
                     (int64) h, (int64) h);
                 d.mlp.gateProj.matvecColsF16(this.bdXh, (int64) h, n, this.bdG, (int64) inter, false);
@@ -4296,7 +4298,7 @@ public final class CausalLM extends InfModule {
                     this.bdU, (int64) inter);
             }
             int64 gn = (int64) n * (int64) inter;
-            if (d.mlp.downProj.colsF16Ready()) {
+            if (this.f16Site(d.mlp.downProj)) {
                 Prim.gluDevice(this.bdG, this.bdU, gn, d.activation);
                 QuantKernel.f16SlotPackRowsLaunchNoSync(this.bdXh, this.bdG, (int64) n, (int64) inter,
                     (int64) inter, (int64) inter);
@@ -4336,7 +4338,7 @@ public final class CausalLM extends InfModule {
             b = b + 1;
         }
         this.bdTb4 = Clock.nanoTime();
-        if (this.lmHead.colsF16Ready()) {
+        if (this.f16Site(this.lmHead)) {
             QuantKernel.f16SlotPackRowsLaunchNoSync(this.bdXh, this.bdXn, (int64) n, (int64) h,
                 (int64) h, (int64) h);
             this.lmHead.matvecColsF16(this.bdXh, (int64) h, n, this.bdLogits, (int64) vocab, false);
@@ -4378,6 +4380,143 @@ public final class CausalLM extends InfModule {
         this.bpTok(slot).hostStore(this.bp.host);
     }
 
+    /** 0 unasked, 1 the f16 columns at every batched site, 2 the q8_K columns, 3 timing the two over real steps. */
+    int32 f16Step = 0;
+    boolean bdF16 = true;
+    int32 trialQueued = 0;
+    int32 trialDone = 0;
+    int64 trialLastNs = 0L;
+    int64[] trialPerTok = null;
+    int32[] trialN = null;
+    static int64 f16StepTrials = 0L;
+    /** Steps a trial block holds, and blocks a trial runs: two warm blocks, then f16 and q8 alternating. */
+    public static final int32 TRIAL_BLOCK = 6;
+    public static final int32 TRIAL_BLOCKS = 6;
+
+    /** How many f16-against-q8 step trials ran in this process. */
+    public static int64 f16StepTrialCount() { return CausalLM.f16StepTrials; }
+
+    /** The held step answer: 0 unanswered, 1 f16, 2 q8_K, 3 a trial in progress. */
+    public int32 f16StepState() { return this.f16Step; }
+
+    /** Pins the step answer (1 f16, 2 q8_K, 0 to ask the store and time again); tests and benches. */
+    public void pinF16Step(int32 v) { this.f16Step = v; }
+
+    /** The arm trial step `i` takes: f16 in even blocks, q8_K in odd ones. */
+    public static boolean trialArmF16(int32 i) { return (i / CausalLM.TRIAL_BLOCK) % 2 == 0; }
+
+    /** The median of `v[0..n)`, sorting it in place; 0 when empty. */
+    public static int64 medianOf(int64[] v, int32 n) {
+        if (n <= 0) { return 0L; }
+        int32 i = 1;
+        while (i < n) {
+            int64 x = v[(int64) i];
+            int32 j = i - 1;
+            while (j >= 0 && v[(int64) j] > x) { v[(int64) (j + 1)] = v[(int64) j]; j = j - 1; }
+            v[(int64) (j + 1)] = x;
+            i = i + 1;
+        }
+        return v[(int64) (n / 2)];
+    }
+
+    /** Whether the f16 arm wins: per-step nanoseconds a token `perTok[i]` for the measured steps (from the third block),
+     *  the f16 median no more than the q8_K median, so a step stalled by host work does not decide it. */
+    public static boolean f16StepWins(int64[] perTok, int32 total) {
+        int64[] f #= heap int64[(int64) total];
+        int64[] q #= heap int64[(int64) total];
+        int32 nf = 0;
+        int32 nq = 0;
+        int32 i = 2 * CausalLM.TRIAL_BLOCK;
+        while (i < total) {
+            if (CausalLM.trialArmF16(i)) { f[(int64) nf] = perTok[(int64) i]; nf = nf + 1; }
+            else { q[(int64) nq] = perTok[(int64) i]; nq = nq + 1; }
+            i = i + 1;
+        }
+        if (nf == 0 || nq == 0) { return true; }
+        return CausalLM.medianOf(f, nf) <= CausalLM.medianOf(q, nq);
+    }
+
+    /** Whether this batched step takes `lin`'s f16 columns: the step's arm, and the kernel serves the weight. */
+    boolean f16Site(Linear lin) { return this.bdF16 && lin.colsF16Ready(); }
+
+    #String f16StepKnob() {
+        DecoderLayer d0 = this.model.layerArr[0];
+        String k #= "f16Step-" + this.cfg.hiddenSize + "x" + this.cfg.intermediateSize + "x" + this.model.numLayers
+            + "-v" + this.cfg.vocabSize + "-t" + d0.selfAttn.qProj.packedTy + "." + d0.mlp.downProj.packedTy
+            + "." + this.lmHead.packedTy;
+        return #k;
+    }
+
+    #String f16StepBuildId() {
+        String id #= Linear.choiceBuildId("q6kF16WaveMatVecColsKernel", "q6kQ8WaveMatVecColsKernel") + "/"
+            + Linear.choiceBuildId("q80F16WaveMatVecColsKernel", "q80Q8WaveMatVecColsKernel");
+        return #id;
+    }
+
+    /** Sets the arm of the batched step about to be issued: the stored answer, f16 untimed, else the trial's next arm. */
+    void f16StepBegin(int32 n) {
+        if (this.f16Step == 0) {
+            String knob #= this.f16StepKnob();
+            String bid #= this.f16StepBuildId();
+            int32 v = Linear.recalled(knob, bid);
+            if (v == 0 && (Linear.tuneDir.byteLength() == 0 || TuneMode.skipTiming(Linear.tuneDir) || !Linear.f16ColsOn)) { v = 1; }
+            if (v == 0) {
+                v = 3;
+                int32 total = CausalLM.TRIAL_BLOCK * CausalLM.TRIAL_BLOCKS;
+                this.trialPerTok #= heap int64[total];
+                this.trialN #= heap int32[total];
+                this.trialQueued = 0;
+                this.trialDone = 0;
+                this.trialLastNs = 0L;
+            }
+            this.f16Step = v;
+        }
+        if (this.f16Step != 3) {
+            this.bdF16 = this.f16Step == 1;
+            return;
+        }
+        int32 i = this.trialQueued;
+        if (i < CausalLM.TRIAL_BLOCK * CausalLM.TRIAL_BLOCKS) {
+            this.bdF16 = CausalLM.trialArmF16(i);
+            this.trialN[(int64) i] = n;
+        } else {
+            this.bdF16 = true;
+        }
+        this.trialQueued = i + 1;
+    }
+
+    /** Books the completion of the oldest batched step still in a trial, and gives the verdict after the last block. */
+    void f16StepEnd() {
+        if (this.f16Step != 3) { return; }
+        int64 now = Clock.nanoTime();
+        int32 i = this.trialDone;
+        int32 total = CausalLM.TRIAL_BLOCK * CausalLM.TRIAL_BLOCKS;
+        if (i >= total) { return; }
+        if (this.trialLastNs > 0L && this.trialN[(int64) i] > 0) {
+            this.trialPerTok[(int64) i] = (now - this.trialLastNs) / (int64) this.trialN[(int64) i];
+        }
+        this.trialLastNs = now;
+        this.trialDone = i + 1;
+        if (this.trialDone < total) { return; }
+        boolean f16 = CausalLM.f16StepWins(this.trialPerTok, total);
+        this.f16Step = f16 ? 1 : 2;
+        CausalLM.f16StepTrials = CausalLM.f16StepTrials + 1L;
+        Diag.emit("f16-step", 0 - 1, f16 ? "f16" : "q8", 0L, 0L, 0L, 0L, (int64) this.cfg.hiddenSize, 0L);
+        if (Linear.tuneDir.byteLength() > 0) {
+            String knob #= this.f16StepKnob();
+            String bid #= this.f16StepBuildId();
+            Autotune.rememberFor(Linear.tuneDir, knob, this.f16Step, bid);
+        }
+    }
+
+    /** Drops this model's stored step answer, so the next batched step times again (tests). */
+    public void forgetF16Step() {
+        this.f16Step = 0;
+        if (Linear.tuneDir.byteLength() == 0) { return; }
+        String k #= this.f16StepKnob();
+        Autotune.invalidate(Linear.tuneDir, k);
+    }
+
     /**
      * Queue one batched decode step of `n` sequences whose input tokens the device
      * reads from pipeline buffer `inSlot` and whose argmaxes it writes to `outSlot`;
@@ -4411,6 +4550,7 @@ public final class CausalLM extends InfModule {
                 this.bpTok(inSlot), (int64) n, (int64) h);
         }
         this.scaleEmbeddedDevice(this.bdHs, (int64) n * (int64) h);
+        this.f16StepBegin(n);
         this.decodeBatchRows(seqs, n, this.bpTok(outSlot), this.bp.rowTab(outSlot));
         this.bpEvent(outSlot).recordOn(QuantKernel.stream());
         this.pipeQueued = this.pipeQueued + 1;
@@ -4421,6 +4561,7 @@ public final class CausalLM extends InfModule {
     /** Wait for the batched step whose argmaxes go to `outSlot` and copy its `n` tokens to `out`. */
     public void awaitDecodeBatch(int32 outSlot, int32 n, int32[] out) {
         this.bpEvent(outSlot).waitHost();
+        this.f16StepEnd();
         if (this.pipeQueued > 0) { this.pipeQueued = this.pipeQueued - 1; }
         this.bpTok(outSlot).hostLoad(this.bp.host);
         int32 i = 0;
@@ -4483,11 +4624,13 @@ public final class CausalLM extends InfModule {
         int64 tb1 = Clock.nanoTime();
         this.bdHs.upload(this.bdHsHost, (int64) n * (int64) h);
         int64 tb2 = Clock.nanoTime();
+        this.f16StepBegin(n);
         this.decodeBatchRows(seqs, n, this.bdTok, null);
         int64 tb3 = this.bdTb3;
         int64 tb4 = this.bdTb4;
         KernelStream s = QuantKernel.stream();
         s.sync();
+        this.f16StepEnd();
         this.bdTok.download(this.bdTokHost, (int64) n);
         b = 0;
         while (b < n) {

@@ -1,0 +1,117 @@
+package dev.cajeta.llm.selftest;
+
+import cajeta.io.file.Path;
+import cajeta.xpu.Device;
+import dev.cajeta.unit.AfterEach;
+import dev.cajeta.unit.Assert;
+import dev.cajeta.unit.Test;
+import dev.cajeta.llm.model.CausalLM;
+import dev.cajeta.llm.model.Linear;
+import dev.cajeta.ml.kernels.tune.TuneMode;
+
+/** gpu-kernel-parity 17.2.1.4.7: the batched decode takes the f16 or the q8_K columns at every site, one answer per model, timed over real steps. */
+public class F16StepTest {
+
+    public F16StepTest() { return; }
+
+    @AfterEach
+    public void restore() {
+        Linear.setTuneDir("");
+        return;
+    }
+
+    /** A trial alternates blocks: f16 in even blocks, q8_K in odd ones. */
+    @Test
+    public void aTrialAlternatesItsArmsByBlock() {
+        int32 b = CausalLM.TRIAL_BLOCK;
+        Assert.isTrue(CausalLM.trialArmF16(0));
+        Assert.isTrue(CausalLM.trialArmF16(b - 1));
+        Assert.isFalse(CausalLM.trialArmF16(b));
+        Assert.isFalse(CausalLM.trialArmF16(2 * b - 1));
+        Assert.isTrue(CausalLM.trialArmF16(2 * b));
+    }
+
+    /** Per-step times a token for a whole trial: `f` in f16 steps, `q` in q8_K steps, `stall` at one q8_K step. */
+    static #int64[] trial(int64 f, int64 q, int64 stall) {
+        int32 total = CausalLM.TRIAL_BLOCK * CausalLM.TRIAL_BLOCKS;
+        int64[] v #= heap int64[(int64) total];
+        int32 i = 0;
+        while (i < total) { v[(int64) i] = CausalLM.trialArmF16(i) ? f : q; i = i + 1; }
+        v[(int64) (3 * CausalLM.TRIAL_BLOCK + 1)] = stall;
+        return #v;
+    }
+
+    /** The verdict compares the arms' median times a token: a tie keeps f16, and one stalled step does not decide it
+     *  (measured 2026-12-03: a 419 ms step among 41 ms q8_K steps flipped a summed verdict to f16). */
+    @Test
+    public void theVerdictComparesMedianTimeATokenAndIgnoresAStall() {
+        int32 total = CausalLM.TRIAL_BLOCK * CausalLM.TRIAL_BLOCKS;
+        int64[] a #= F16StepTest.trial(100L, 120L, 120L);
+        Assert.isTrue(CausalLM.f16StepWins(a, total));
+        int64[] b #= F16StepTest.trial(130L, 120L, 120L);
+        Assert.isFalse(CausalLM.f16StepWins(b, total));
+        int64[] c #= F16StepTest.trial(120L, 120L, 120L);
+        Assert.isTrue(CausalLM.f16StepWins(c, total));
+        int64[] d #= F16StepTest.trial(5280L, 5100L, 52000L);
+        Assert.isFalse(CausalLM.f16StepWins(d, total));
+    }
+
+    /** Four prompts prefilled, then `steps` batched steps on `m`. */
+    static void drive(CausalLM m, int32 steps) {
+        int32 n = GemmaBatchDecodeTest.SEQS;
+        int32[] seqs #= heap int32[n];
+        int32[] cur #= heap int32[n];
+        int32[] out #= heap int32[n];
+        int32 q = 0;
+        while (q < n) {
+            int32[] p #= RoutableFixtureTest.promptOf(5 + 3 * q, 3 + 7 * q);
+            seqs[q] = q;
+            cur[q] = m.stepSeq(q, p, 0, 5 + 3 * q);
+            q = q + 1;
+        }
+        int32 g = 0;
+        while (g < steps) {
+            m.stepDecodeBatch(seqs, cur, n, out);
+            q = 0;
+            while (q < n) { cur[q] = out[q]; q = q + 1; }
+            g = g + 1;
+        }
+    }
+
+    /** With a store, a model's batched steps time the f16 against the q8_K columns once, keep the answer, and a fresh
+     *  model recalls it without a trial; with none, they take f16 untimed. */
+    @Test
+    public void theBatchedStepTimesF16AgainstQ8OnceAndAFreshModelRecallsIt() {
+        if (!FourNormDeviceTest.deviceHere()) { RoutableFixtureTest.saySkip(); return; }
+        CausalLM a #= GemmaBatchDecodeTest.mk(128, false, GemmaBatchDecodeTest.SEQS);
+        if (!a.decodeBatchReady()) { DeviceSkip.cannot("no batched decode on " + Device.activeBackend()); return; }
+        if (!a.headLinear().colsF16Ready()) { DeviceSkip.cannot("the f16 columns do not serve the toy on " + Device.activeBackend()); return; }
+        Path dir #= Path.of("tmp/f16-step-tune");
+        dir.mkdirs();
+        boolean uw = TuneMode.untimed();
+        Linear.setTuneDir("tmp/f16-step-tune");
+        TuneMode.setUntimed(false);
+        try {
+            a.forgetF16Step();
+            int64 t0 = CausalLM.f16StepTrialCount();
+            F16StepTest.drive(a, CausalLM.TRIAL_BLOCK * CausalLM.TRIAL_BLOCKS + 2);
+            Assert.equals(t0 + 1L, CausalLM.f16StepTrialCount());
+            int32 st = a.f16StepState();
+            Assert.isTrue(st == 1 || st == 2);
+            CausalLM b #= GemmaBatchDecodeTest.mk(128, false, GemmaBatchDecodeTest.SEQS);
+            F16StepTest.drive(b, 2);
+            Assert.equals(t0 + 1L, CausalLM.f16StepTrialCount());
+            Assert.equals((int64) st, (int64) b.f16StepState());
+            a.forgetF16Step();
+            Linear.setTuneDir("");
+            TuneMode.setUntimed(true);
+            CausalLM c #= GemmaBatchDecodeTest.mk(128, false, GemmaBatchDecodeTest.SEQS);
+            F16StepTest.drive(c, 2);
+            Assert.equals(1L, (int64) c.f16StepState());
+            Assert.equals(t0 + 1L, CausalLM.f16StepTrialCount());
+        } finally {
+            Linear.setTuneDir("");
+            TuneMode.setUntimed(uw);
+        }
+    }
+}
