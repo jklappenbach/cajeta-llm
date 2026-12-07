@@ -4,6 +4,9 @@ import cajeta.lang.String;
 import cajeta.lang.System;
 import cajeta.xpu.Device;
 import cajeta.xpu.KernelBuffer;
+import cajeta.xpu.ShapeChoice;
+import dev.cajeta.ml.kernels.tune.TuneMode;
+import dev.cajeta.llm.model.Prim;
 import dev.cajeta.llm.io.IdBatch;
 import dev.cajeta.llm.io.IdShape;
 import dev.cajeta.llm.io.Quant;
@@ -317,20 +320,100 @@ public class Q6IdTileTest {
         }
     }
 
+    /** gpu-kernel-parity 8.2.6 — the 32-row member, over the 64-row map's halves, agrees with the 64-row member to the
+     *  reassociation bar on ragged groups (a half past its group's end, a short half, whole chunks), and lands no pad row. */
+    @Test
+    public void theThirtyTwoRowMemberAgreesWithTheSixtyFourRowMember() {
+        if (Q6IdTileTest.skip()) { return; }
+        IdShape m32 = null;
+        IdShape m64 = null;
+        int32 n = (int32) WmmaKernel.id6Family().shapes().count();
+        int32 i = 0;
+        while (i < n) {
+            IdShape sh = WmmaKernel.id6Family().shapes().get(i);
+            if (sh.chunkRows() == 32) { m32 = sh; }
+            if (sh.chunkRows() == 64) { m64 = sh; }
+            i = i + 1;
+        }
+        Assert.isTrue(m32 != null);
+        Assert.isTrue(m64 != null);
+        String n32 #= m32.kernel();
+        String n64 #= m64.kernel();
+        if (!KernelCap.usable(n32)) { DeviceSkip.noKernel(n32, Device.activeBackend()); return; }
+        if (!KernelCap.usable(n64)) { DeviceSkip.noKernel(n64, Device.activeBackend()); return; }
+        int8[] raw #= Q6IdTileTest.q6kSyntheticBytes();
+        int8[] split #= Q6IdTileTest.q6kSplitBytes(raw);
+        int64 total = (int64) split.count();
+        KernelBuffer<int8> slab #= heap KernelBuffer<int8>((uint64) (total + 4L));
+        slab.upload(split, total);
+        KernelBuffer<int32> slabW #= slab.wordView();
+        KernelBuffer<int8> xp #= MoeIdMw8Test.packActs();
+        int32 cap = Q6IdTileTest.NP / 64 + Q6IdTileTest.E + 1;
+        KernelBuffer<int32> e64 #= heap KernelBuffer<int32>((uint64) cap);
+        KernelBuffer<int32> t64 #= heap KernelBuffer<int32>((uint64) cap);
+        KernelBuffer<int32> m64b #= heap KernelBuffer<int32>((uint64) cap);
+        KernelBuffer<int32> e128 #= heap KernelBuffer<int32>((uint64) cap);
+        KernelBuffer<int32> t128 #= heap KernelBuffer<int32>((uint64) cap);
+        KernelBuffer<int32> m128 #= heap KernelBuffer<int32>((uint64) cap);
+        KernelBuffer<int32> meta #= heap KernelBuffer<int32>((uint64) 4);
+        IdBatch b #= Q6IdTileTest.batch(xp, e64, t64, m64b, e128, t128, m128, meta, 0, 0);
+        int64 outDim = (int64) Q6IdTileTest.ROWS_E;
+        int64 cols = (int64) Q6IdTileTest.COLS;
+        int64 nAll = ((int64) Q6IdTileTest.NP + 128L) * outDim;
+        float32[] sent = heap float32[nAll];
+        int64 k = 0;
+        while (k < nAll) { sent[k] = -7.0f; k = k + 1; }
+        float32[] want = heap float32[nAll];
+        float32[] got = heap float32[nAll];
+        KernelBuffer<float32> y #= heap KernelBuffer<float32>((uint64) nAll);
+        y.upload(sent, nAll);
+        m64.launch(y, slab, slabW, b, outDim, cols, outDim);
+        QuantKernel.stream().sync();
+        y.download(want, nAll);
+        y.upload(sent, nAll);
+        int64[] vc #= ValueCheck.mark();
+        m32.launch(y, slab, slabW, b, outDim, cols, outDim);
+        QuantKernel.stream().sync();
+        y.download(got, nAll);
+        int64 nOut = (int64) Q6IdTileTest.NP * outDim;
+        k = 0;
+        while (k < nOut) {
+            float32 d = got[k] - want[k];
+            if (d < 0.0f) { d = 0.0f - d; }
+            float32 mag = want[k] < 0.0f ? 0.0f - want[k] : want[k];
+            if (d > mag * 0.002f + 0.002f) {
+                Assert.fail(n32 + " vs " + n64 + " at [" + k + "] (token " + (k / outDim) + ", row " + (k % outDim)
+                    + "): " + got[k] + " vs " + want[k]);
+                return;
+            }
+            k = k + 1;
+        }
+        while (k < nAll) {
+            if (got[k] != -7.0f) {
+                Assert.fail(n32 + " wrote pad row " + (k / outDim) + ": a half's rows past its group landed");
+                return;
+            }
+            k = k + 1;
+        }
+        ValueCheck.credit(vc);
+    }
+
     /** The family serves the 30B's down bank at a 512-token prefill (4096
      *  expert rows, 2048 out, 768 cols) wherever a member lowers, names its
-     *  64- and 128-row members over the two chunk maps, and is the family a
+     *  32-, 64- and 128-row members over the two chunk maps, and is the family a
      *  Q6_K bank (ggml type 14) asks for. */
     @Test
     public void theQ6IdFamilyServesTheThirtyBDownShape() {
         if (Q6IdTileTest.skip()) { return; }
         int32 n = (int32) WmmaKernel.id6Family().shapes().count();
+        boolean saw32 = false;
         boolean saw64 = false;
         boolean saw128 = false;
         boolean any = false;
         int32 i = 0;
         while (i < n) {
             IdShape sh = WmmaKernel.id6Family().shapes().get(i);
+            if (sh.chunkRows() == 32) { saw32 = true; }
             if (sh.chunkRows() == 64) { saw64 = true; }
             if (sh.chunkRows() == 128) { saw128 = true; }
             String name #= sh.kernel();
@@ -338,6 +421,7 @@ public class Q6IdTileTest {
             Assert.isTrue(sh.fits(4096L, 2048L, 768L));
             i = i + 1;
         }
+        Assert.isTrue(saw32);
         Assert.isTrue(saw64);
         Assert.isTrue(saw128);
         String routed #= WmmaKernel.idFamilyFor(Quant.GG_Q6_K).shapes().get(0).kernel();
@@ -355,5 +439,97 @@ public class Q6IdTileTest {
         Assert.isTrue(WmmaKernel.idFamilyServesFor(Quant.GG_Q6_K, 4096L, 2048L, 768L));
         // An outDim off the 64 grid is nobody's.
         Assert.isFalse(WmmaKernel.idFamilyServesFor(Quant.GG_Q6_K, 4096L, 2080L, 768L));
+    }
+
+    /** gpu-kernel-parity 8.2.6.1.2 — an Id trial's sample is its member's own launch: at the 30B's down bank with 16
+     *  rows an expert, where the 32-row member is the fastest by about a third, heavy unrelated work queued after each
+     *  of its launches does not count against it, and the trial chooses it. */
+    @Test
+    public void anIdTrialTimesTheMembersOwnLaunch() {
+        if (Q6IdTileTest.skip()) { return; }
+        int64 experts = 128L;
+        int64 outDim = 2048L;
+        int64 cols = 768L;
+        int64 np = 2048L;
+        int64 per = np / experts;
+        String fast = "Q6IdTile_32_64_16_32_128_q6kId";
+        if (!KernelCap.usable(fast)) { DeviceSkip.noKernel(fast, Device.activeBackend()); return; }
+        String why #= WmmaKernel.idPruneReason(fast, np, outDim, cols);
+        if (why.count() > 0L) { DeviceSkip.tracked(why, "gpu-kernel-parity 8.2.6"); return; }
+        int64 bpr = cols / 256L;
+        int64 nRows = experts * outDim;
+        int64 total = nRows * bpr * 210L;
+        int8[] raw = heap int8[total];
+        int64 i = 0;
+        while (i < total) {
+            int64 off = i % 210L;
+            if (off == 209L) { raw[i] = (int8) 36; }
+            else if (off == 208L) { raw[i] = (int8) (((i / 210L) * 37L + 11L) % 256L); }
+            else { raw[i] = (int8) ((i * 131L + 17L) % 256L); }
+            i = i + 1;
+        }
+        int64 resBytes = nRows * Quant.rowResidentBytes(Quant.GG_Q6_K, bpr);
+        int8[] dev = heap int8[resBytes];
+        Quant.splitInto(Quant.GG_Q6_K, raw, 0L, nRows, bpr, dev, 0L);
+        KernelBuffer<int8> slab #= heap KernelBuffer<int8>((uint64) (resBytes + 4L));
+        slab.upload(dev, resBytes);
+        KernelBuffer<int32> slabW #= slab.wordView();
+        int64 npp = np + 64L;
+        float32[] xv = heap float32[npp * cols];
+        i = 0;
+        while (i < npp * cols) { xv[i] = (float32) ((i % 25) - 12) / 64.0f; i = i + 1; }
+        KernelBuffer<float32> xf #= heap KernelBuffer<float32>((uint64) (npp * cols));
+        xf.upload(xv, npp * cols);
+        KernelBuffer<int8> xp #= heap KernelBuffer<int8>((uint64) ((npp * cols / 256L) * 320L));
+        QuantKernel.q8kPackLaunchNoSync(xp, xf, npp * cols);
+        int32 ne = (int32) experts;
+        int32[] mE = heap int32[ne];
+        int32[] mT = heap int32[ne];
+        int32[] mM = heap int32[ne];
+        int32 e = 0;
+        while (e < ne) { mE[e] = e; mT[e] = e * (int32) per; mM[e] = (e + 1) * (int32) per; e = e + 1; }
+        KernelBuffer<int32> e64 #= heap KernelBuffer<int32>((uint64) ne);
+        KernelBuffer<int32> t64 #= heap KernelBuffer<int32>((uint64) ne);
+        KernelBuffer<int32> m64 #= heap KernelBuffer<int32>((uint64) ne);
+        KernelBuffer<int32> e128 #= heap KernelBuffer<int32>((uint64) ne);
+        KernelBuffer<int32> t128 #= heap KernelBuffer<int32>((uint64) ne);
+        KernelBuffer<int32> m128 #= heap KernelBuffer<int32>((uint64) ne);
+        e64.upload(mE, experts); t64.upload(mT, experts); m64.upload(mM, experts);
+        e128.upload(mE, experts); t128.upload(mT, experts); m128.upload(mM, experts);
+        int32[] metaH = heap int32[4];
+        metaH[0] = ne;
+        metaH[1] = ne;
+        KernelBuffer<int32> meta #= heap KernelBuffer<int32>((uint64) 4);
+        meta.upload(metaH, 4L);
+        IdBatch b #= heap IdBatch(xp, e64, t64, m64, e128, t128, m128, meta, experts, experts, np, experts);
+        KernelBuffer<float32> y #= heap KernelBuffer<float32>((uint64) ((np + 128L) * outDim));
+        int64 bigN = 33554432L;
+        KernelBuffer<float32> big #= heap KernelBuffer<float32>((uint64) bigN);
+        KernelBuffer<float32> big2 #= heap KernelBuffer<float32>((uint64) bigN);
+        boolean untimedWas = TuneMode.untimed();
+        TuneMode.setUntimed(false);
+        ShapeChoice.clearShapeOverride(WmmaKernel.ID6_FAMILY);
+        WmmaKernel.forgetIdShapes();
+        WmmaKernel.forgetIdStoreFor(Quant.GG_Q6_K, np, outDim, cols);
+        int32 launches = 3 * ShapeChoice.rounds + 2;
+        String chosen #= "" + "";
+        int32 k = 0;
+        while (k < launches) {
+            WmmaKernel.idLayerMark();
+            WmmaKernel.idLaunchNoSyncFor(Quant.GG_Q6_K, y, slab, slabW, b, outDim, cols, outDim);
+            chosen #= WmmaKernel.lastIdKernel();
+            if (chosen.equals(fast)) {
+                Prim.addDevice(big, big2, bigN);
+                Prim.addDevice(big, big2, bigN);
+                Prim.addDevice(big, big2, bigN);
+            }
+            k = k + 1;
+        }
+        QuantKernel.stream().sync();
+        WmmaKernel.forgetIdShapes();
+        WmmaKernel.forgetIdStoreFor(Quant.GG_Q6_K, np, outDim, cols);
+        TuneMode.setUntimed(untimedWas);
+        System.stdout.println("   the Id trial at 16 rows an expert chose " + chosen);
+        if (!chosen.equals(fast)) { Assert.fail("the Id trial chose " + chosen + ", not the faster " + fast); }
     }
 }
