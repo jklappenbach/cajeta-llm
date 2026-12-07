@@ -141,6 +141,7 @@ skip_notes() {
 # DECLINED rows come from the compiler's [xpu-kernel-skipped] notes, which
 # name the kernels the registry never saw. Written to build/census-<be>.tsv;
 # the checked-in copies under census/ are refreshed by hand from there.
+# The runtime's `rung-row` lines, summed per kernel and rung, go to build/rungs-<be>.tsv.
 census_table() {
     local log="$1" be="$2" lvl="${3:-}" tsv errlog
     mkdir -p "$here/build"
@@ -155,6 +156,15 @@ census_table() {
     local rows
     rows=$(( $(wc -l < "$tsv") - 1 ))
     echo ">> census table: $tsv (${rows} rows; DECLINED rows are the compiler notes)"
+    local rtsv rk rl
+    rtsv="$here/build/rungs-${be}${lvl:+-$lvl}.tsv"
+    { printf 'kernel\trung\tlaunches\n'
+      { grep "^rung-row"$'\t' "$log" || true; } \
+        | awk -F'\t' '{ n[$2 "\t" $3] += $4 } END { for (k in n) print k "\t" n[k] }' | sort
+    } > "$rtsv"
+    rk=$(( $(wc -l < "$rtsv") - 1 ))
+    rl=$(awk -F'\t' 'NR > 1 { s += $3 } END { print s + 0 }' "$rtsv")
+    echo ">> rungs: ${rk} kernel(s) ran on a rung, ${rl} launch(es): $rtsv"
 }
 
 run_suite() {
