@@ -141,7 +141,8 @@ skip_notes() {
 # DECLINED rows come from the compiler's [xpu-kernel-skipped] notes, which
 # name the kernels the registry never saw. Written to build/census-<be>.tsv;
 # the checked-in copies under census/ are refreshed by hand from there.
-# The runtime's `rung-row` lines, summed per kernel and rung, go to build/rungs-<be>.tsv.
+# The runtime's `rung-row` lines, summed per kernel and rung, and its `rung-pick` lines (rungs resolved at device
+# open, 0 launches when the kernel never ran) go to build/rungs-<be>.tsv.
 census_table() {
     local log="$1" be="$2" lvl="${3:-}" tsv errlog
     mkdir -p "$here/build"
@@ -156,15 +157,17 @@ census_table() {
     local rows
     rows=$(( $(wc -l < "$tsv") - 1 ))
     echo ">> census table: $tsv (${rows} rows; DECLINED rows are the compiler notes)"
-    local rtsv rk rl
+    local rtsv rk rl rp
     rtsv="$here/build/rungs-${be}${lvl:+-$lvl}.tsv"
     { printf 'kernel\trung\tlaunches\n'
-      { grep "^rung-row"$'\t' "$log" || true; } \
-        | awk -F'\t' '{ n[$2 "\t" $3] += $4 } END { for (k in n) print k "\t" n[k] }' | sort
+      { grep -E "^rung-(row|pick)"$'\t' "$log" || true; } \
+        | awk -F'\t' '{ k = $2 "\t" $3; n[k] += ($1 == "rung-row") ? $4 : 0 }
+                       END { for (k in n) print k "\t" n[k] }' | sort
     } > "$rtsv"
-    rk=$(( $(wc -l < "$rtsv") - 1 ))
+    rk=$(awk -F'\t' 'NR > 1 && $3 > 0' "$rtsv" | wc -l)
     rl=$(awk -F'\t' 'NR > 1 { s += $3 } END { print s + 0 }' "$rtsv")
-    echo ">> rungs: ${rk} kernel(s) ran on a rung, ${rl} launch(es): $rtsv"
+    rp=$(awk -F'\t' 'NR > 1 && $3 == 0' "$rtsv" | wc -l)
+    echo ">> rungs: ${rk} kernel(s) ran on a rung, ${rl} launch(es); ${rp} resolved off native and never launched: $rtsv"
 }
 
 run_suite() {
@@ -598,6 +601,8 @@ fi
 # some unrelated test had run first (ResidentMoeDecodeTest's capped arm,
 # xpu-kernel-adaptor 12.2.10). CAJETA_XPU_POISON=0 is the control.
 export CAJETA_XPU_POISON="${CAJETA_XPU_POISON:-1}"
+# Each process prints its `rung-pick` lines at exit (gpu-kernel-parity 14.2.1).
+export CAJETA_XPU_RUNG_REPORT="${CAJETA_XPU_RUNG_REPORT:-1}"
 # The engine's tuned choices persist per user by default; a test run keeps none,
 # so no earlier run's verdict reaches a test (cajeta-llm 15.2.12.2.1.1.1).
 export CAJETA_LLM_TUNE_DIR="${CAJETA_LLM_TUNE_DIR:-off}"
